@@ -172,6 +172,68 @@ def routes(text: str) -> list[str]:
     return sorted(found)
 
 
+_MONTHS = {
+    name: number
+    for number, names in enumerate(
+        [
+            ("jan", "january"), ("feb", "february"), ("mar", "march"), ("apr", "april"),
+            ("may",), ("jun", "june"), ("jul", "july"), ("aug", "august"),
+            ("sep", "sept", "september"), ("oct", "october"), ("nov", "november"),
+            ("dec", "december"),
+        ],
+        start=1,
+    )
+    for name in names
+}
+
+#: "2026-12-17".
+_ISO_DATE_RE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})\b")
+#: "17 Dec 2026", "17DEC", "17DEC26", "17 December".
+_DAY_MONTH_RE = re.compile(r"\b(\d{1,2})\s*([A-Za-z]{3,9})\.?,?(?:\s*(\d{4}|\d{2})\b)?")
+#: "Dec 17, 2026", "December 17".
+_MONTH_DAY_RE = re.compile(r"\b([A-Za-z]{3,9})\.?\s+(\d{1,2})(?:st|nd|rd|th)?\b,?(?:\s*(\d{4})\b)?")
+
+
+def _dates_on(line: str) -> list[tuple[int | None, int, int]]:
+    """Every (year, month, day) written on one line. Year is None when absent."""
+    found = []
+    for match in _ISO_DATE_RE.finditer(line):
+        found.append((int(match.group(1)), int(match.group(2)), int(match.group(3))))
+    for match in _DAY_MONTH_RE.finditer(line):
+        month = _MONTHS.get(match.group(2).lower())
+        if month:
+            year = match.group(3)
+            year = None if year is None else int(year) + (2000 if len(year) == 2 else 0)
+            found.append((year, month, int(match.group(1))))
+    for match in _MONTH_DAY_RE.finditer(line):
+        month = _MONTHS.get(match.group(1).lower())
+        if month:
+            year = int(match.group(3)) if match.group(3) else None
+            found.append((year, month, int(match.group(2))))
+    return [(y, m, d) for y, m, d in found if 1 <= d <= 31]
+
+
+def dated_routes(text: str) -> list[tuple[tuple[int | None, int, int], str]]:
+    """Coded routes printed on the same line as a date: ((year, month, day), "LGA-GSO").
+
+    The direction check needs a date as well as a route because a return
+    trip prints both directions. A Delta receipt's baggage table writes
+    "Thu 17 Dec 2026  LGA-GSO" and "Sun 27 Dec 2026  GSO-LGA", and that pairing
+    is the only deterministic statement on the page of which way each flight
+    goes: the itinerary block above it lays the airports out in columns that a
+    model read backwards.
+    """
+    found = []
+    for line in text.splitlines():
+        line_routes = routes(line)
+        if not line_routes:
+            continue
+        for when in _dates_on(line):
+            for route in line_routes:
+                found.append((when, route))
+    return found
+
+
 def barcode_legs(payloads: list[str]) -> int:
     """Legs stated by boarding-pass barcodes themselves.
 

@@ -95,6 +95,10 @@ def _read_with_models(
     expect = manifest.read(text, payloads, len(ingested.image_paths)).named
     records = _read_with_models_uncorrected(text, ingested, itinerary, payloads, expect)
     _correct_numbers_against_page(records, expect)
+    # Here as well as after the second pass: a reversed leg leaves its true
+    # route unclaimed, and that alone sends the reader back for a "missing"
+    # leg that is really this one, read the wrong way round.
+    _correct_direction_against_page(records, text)
     return records
 
 
@@ -202,6 +206,84 @@ def _read_with_models_uncorrected(
         conversation=exchange,
         adjudicator=adjudicator,
     )
+
+
+def _correct_direction_against_page(records: list[Record], text: str) -> None:
+    """Turn a leg round when the page says it goes the other way.
+
+    A Delta receipt lays its itinerary out in columns, "NYC-LAGUARDIA" above
+    "08:55PM  GREENSBORO", and a model read the outbound flight as
+    Greensboro to New York. Both directions of a return trip are real routes
+    and the times were right, so the reversed leg passed every quote, distance
+    and timezone check; only the completeness warning noticed that LGA-GSO had
+    gone unclaimed. The page settled it in its baggage table, which prints
+    "Thu 17 Dec 2026  LGA-GSO".
+
+    Two deterministic signals, the stronger first:
+
+    * a route printed beside the leg's own departure date. If that date carries
+      the reverse of what was read and never the route as read, it is reversed;
+    * with no dated route for that day, a route the page prints in one
+      direction only. Reversed only if no other leg already claims the printed
+      direction, since a return trip legitimately holds both.
+
+    Only model readings are touched. A barcode or a calendar attachment states
+    its direction outright and is not second-guessed by a baggage table.
+    """
+    dated = manifest.dated_routes(text)
+    # A route the page dates belongs to that date. Seen on a different day
+    # from this leg, it says nothing about this leg's direction.
+    printed = set(manifest.routes(text)) - {route for _, route in dated}
+
+    def route_of(record) -> str | None:
+        origin = getattr(getattr(record, "origin", None), "iata", None)
+        destination = getattr(getattr(record, "destination", None), "iata", None)
+        if not origin or not destination:
+            return None
+        return f"{origin.upper()}-{destination.upper()}"
+
+    for record in records:
+        if getattr(record.provenance, "extractor", None) != "llm":
+            continue
+        claimed = route_of(record)
+        departure = getattr(record, "departure", None)
+        if claimed is None or departure is None:
+            continue
+        origin, destination = claimed.split("-")
+        reverse = f"{destination}-{origin}"
+
+        day = departure.local.date()
+        on_day = {
+            route
+            for (year, month, dom), route in dated
+            if month == day.month and dom == day.day and year in (None, day.year)
+        }
+        if on_day:
+            if reverse not in on_day or claimed in on_day:
+                continue
+            why = f"the document pairs {day:%d %b %Y} with {reverse}"
+        else:
+            if reverse not in printed or claimed in printed:
+                continue
+            others = {route_of(r) for r in records if r is not record}
+            if reverse in others:
+                continue
+            why = f"the document prints {reverse} and never {claimed}"
+
+        record.origin, record.destination = record.destination, record.origin
+        # A zone already on a time came from the airport it was read beside,
+        # so it moves with that airport. Usually unset here; resolved later.
+        arrival = getattr(record, "arrival", None)
+        if arrival is not None:
+            departure.timezone, arrival.timezone = arrival.timezone, departure.timezone
+        else:
+            departure.timezone = None
+        record.add_issue(
+            IssueLevel.INFO,
+            "leg.direction_corrected_from_page",
+            f"The leg was read as {claimed}, but {why}. Turned round to match the page.",
+            "pipeline",
+        )
 
 
 def _correct_numbers_against_page(records: list[Record], expect: list[str]) -> None:
@@ -438,6 +520,7 @@ def _process(
             )
             if not candidates:
                 candidates.extend(_second_pass_for_nothing_at_all(model_text, ingested, itinerary))
+            _correct_direction_against_page(candidates, model_text)
         except llm_extractor.LLMUnavailable as exc:
             itinerary.add_issue(
                 IssueLevel.WARN,
