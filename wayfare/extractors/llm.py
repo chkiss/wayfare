@@ -906,7 +906,16 @@ def _verify_evidence(entry: dict, source_text: str) -> tuple[set[str], set[str],
 
         quote = evidence.get(field)
         if not isinstance(quote, str) or not quote.strip():
-            unsupported.add(field)
+            # A value printed on the page exactly as given is its own quote.
+            # Measured: a model returned operator "Endeavor Air", correct and
+            # verbatim on the receipt, with no evidence entry, and the value
+            # was discarded and both legs held for it. Exact containment only,
+            # and only for a value long and wordy enough not to turn up by
+            # chance: "DL" or "08" proves nothing.
+            if _self_evident(value, haystack):
+                supported.add(field)
+            else:
+                unsupported.add(field)
             continue
 
         needle = _normalise(quote)
@@ -920,6 +929,23 @@ def _verify_evidence(entry: dict, source_text: str) -> tuple[set[str], set[str],
         else:
             unsupported.add(field)
     return supported, unsupported, corrected
+
+
+#: Shortest value accepted as its own quote. Long enough that a carrier
+#: code, an hour or a seat letter cannot qualify by coincidence.
+SELF_EVIDENT_MIN_LENGTH = 5
+
+
+def _self_evident(value, haystack: str) -> bool:
+    """Is this value, unquoted, printed verbatim on the page?"""
+    if not isinstance(value, str):
+        return False
+    needle = _normalise(value)
+    if len(needle.strip()) < SELF_EVIDENT_MIN_LENGTH:
+        return False
+    if sum(char.isalpha() for char in needle) < 3:
+        return False
+    return needle in haystack
 
 
 def _assembled_from(needle: str, haystack: str) -> bool:

@@ -66,6 +66,32 @@ def test_quote_matching_survives_ocr_whitespace_noise():
     assert "confirmation" in supported
 
 
+def test_an_unquoted_value_printed_verbatim_is_its_own_quote():
+    """Measured: operator "Endeavor Air" returned with no evidence entry."""
+    good = entry(operator="British Airways")
+    supported, unsupported, _ = llm._verify_evidence(good, SOURCE)
+    assert "operator" in supported
+
+
+def test_an_unquoted_value_not_on_the_page_is_still_rejected():
+    bad = entry(operator="Virgin Atlantic")
+    supported, unsupported, _ = llm._verify_evidence(bad, SOURCE)
+    assert "operator" in unsupported
+
+
+def test_a_short_unquoted_value_proves_nothing():
+    """"12" is on the page, inside "12:25"; that is not evidence of a seat."""
+    bad = entry(seat="12")
+    supported, unsupported, _ = llm._verify_evidence(bad, SOURCE)
+    assert "seat" in unsupported
+
+
+def test_a_numeric_unquoted_value_proves_nothing():
+    bad = entry(seat="09:35")
+    supported, unsupported, _ = llm._verify_evidence(bad, SOURCE)
+    assert "seat" in unsupported
+
+
 def test_reply_wrapped_in_a_code_fence_is_still_parsed():
     parsed = llm._parse_json('```json\n{"records": []}\n```')
     assert parsed == {"records": []}
