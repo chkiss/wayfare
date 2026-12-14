@@ -186,3 +186,26 @@ def test_the_ics_reaches_the_review_screen(tmp_path, monkeypatch):
     submission = store.commit(wrap(flight()), "boarding-pass.png", dry_run=True)
     (record,) = submission.to_dict()["records"]
     assert record["ics"].startswith("BEGIN:VCALENDAR")
+
+
+def test_each_leg_of_a_booking_gets_its_own_uid(tmp_path, monkeypatch):
+    """Two legs sharing a UID: importing the second file replaces the first."""
+    monkeypatch.setenv("WAYFARE_STATE_DIR", str(tmp_path))
+    import wayfare.config as config
+
+    from wayfare import store
+
+    config._config = None
+    back = flight()
+    back.number = "112"
+    itinerary = Itinerary()
+    itinerary.records = [flight(), back]
+    submission = store.commit(itinerary, "itinerary.pdf", dry_run=True)
+    uids = [
+        line
+        for record in submission.to_dict()["records"]
+        for line in record["ics"].splitlines()
+        if line.startswith("UID:")
+    ]
+    assert len(uids) == 2
+    assert len(set(uids)) == 2

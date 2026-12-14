@@ -157,7 +157,7 @@ def commit(
         if zone:
             conventions["default_timezone"] = zone
 
-    for record in itinerary.records:
+    for position, record in enumerate(itinerary.records):
         status, reason = decide(record, allow_promote)
         outcome = RecordOutcome(
             summary=event_summary(record, conventions),
@@ -165,7 +165,12 @@ def commit(
             status=status,
             reason=reason,
             issues=[i.model_dump(mode="json") for i in record.issues],
-            ics=record_to_ics(record, conventions, uid_seed=submission.submission_id),
+            # Seeded per record: the event index restarts at zero for each one,
+            # so a submission-wide seed gave every leg of a booking the same
+            # UID and importing the second file replaced the first.
+            ics=record_to_ics(
+                record, conventions, uid_seed=f"{submission.submission_id}-{position}"
+            ),
             disputes=[dict(d) for d in record.disputes],
             record=record.model_dump(mode="json"),
         )
@@ -505,7 +510,7 @@ def resolve_dispute(
     # strings would leave them disagreeing with each other.
     conventions = load_conventions()
     stored["summary"] = event_summary(record, conventions)
-    stored["ics"] = record_to_ics(record, conventions, uid_seed=submission_id)
+    stored["ics"] = record_to_ics(record, conventions, uid_seed=f"{submission_id}-{index}")
     stored["record"] = record.model_dump(mode="json")
     dispute["chosen"] = value
 
