@@ -156,15 +156,16 @@ class Config:
     #: These are wrong the day the provider changes them, which is why they are
     #: configuration and not code.
     llm_provider_models: str = field(
-        #: Measured on this machine: solar-pro4 read a receipt correctly in
-        #: 14 seconds, longcat answered, and step-3.7-flash took 91 seconds and
-        #: returned the carrier as "DEL". Zen is absent because its free tier
-        #: was restricted to OpenCode's own client on 2026-09-07 and now
-        #: answers 400 to everything; put "zen=big-pickle" back if that lifts.
-        default_factory=lambda: os.environ.get(
-            "WAYFARE_LLM_PROVIDER_MODELS",
-            "nous=upstage/solar-pro4:free|meituan/longcat-2.0:free",
-        )
+        #: Empty: every enabled endpoint is discovered. Nous used to be named
+        #: here (solar-pro4, longcat-2.0), and on 2026-12-13 both left its free
+        #: tier — solar-pro4 answering 404 "free period has ended" — so every
+        #: Nous slot in the chain was dead while its catalogue, which does
+        #: publish prices, already listed the replacement (solar-mini-4-5:free,
+        #: measured reading a flight correctly in 2 seconds). Name models only
+        #: for a gateway whose catalogue carries no prices. Zen is absent because
+        #: its free tier was restricted to OpenCode's own client on 2026-09-07
+        #: and answers 400 to everything; put "zen=big-pickle" back if that lifts.
+        default_factory=lambda: os.environ.get("WAYFARE_LLM_PROVIDER_MODELS", ""),
     )
     #: Generous, because the free models that answer at all are slow: measured,
     #: big-pickle read a one-flight receipt correctly in 63 seconds, and the

@@ -590,9 +590,13 @@ def _post(model: str, text: str, cfg, messages: list[dict] | None = None) -> htt
 #: Both inkling models answer every request with
 #: "403 ... is only available on agentic harnesses". Measured: they occupied
 #: two of the four models a quorum of two asks for, on every single upload.
+#:
+#: scaledown/toolcall only ever picks a tool: without a "tools" array it
+#: answers 400, and it has no way to return the text this asks for.
 UNUSABLE = {
     "thinkingmachines/inkling:free",
     "thinkingmachines/inkling-small:free",
+    "scaledown/toolcall:free",
 }
 
 
