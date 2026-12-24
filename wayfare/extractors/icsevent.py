@@ -288,7 +288,7 @@ def _from_event(event, source_file: str) -> list[Record]:
         _HASH_REFERENCE, event.summary, "value"
     )
     start = _local(event.start, event.start_tz, origin)
-    end = _local(event.end, event.start_tz, destination)
+    end = _local(event.end, event.end_tz or event.start_tz, destination)
     if start is None:
         return []
 

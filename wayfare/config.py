@@ -201,6 +201,7 @@ class Config:
     tesseract_bin: str = field(default_factory=lambda: os.environ.get("WAYFARE_TESSERACT", "tesseract"))
     pdftotext_bin: str = field(default_factory=lambda: os.environ.get("WAYFARE_PDFTOTEXT", "pdftotext"))
     pdftoppm_bin: str = field(default_factory=lambda: os.environ.get("WAYFARE_PDFTOPPM", "pdftoppm"))
+    pdfinfo_bin: str = field(default_factory=lambda: os.environ.get("WAYFARE_PDFINFO", "pdfinfo"))
     zbarimg_bin: str = field(default_factory=lambda: os.environ.get("WAYFARE_ZBARIMG", "zbarimg"))
     kitinerary_bin: str = field(
         default_factory=lambda: os.environ.get("WAYFARE_KITINERARY", "kitinerary-extractor")

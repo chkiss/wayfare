@@ -133,12 +133,32 @@ def unnamed_journeys(text: str, records: list) -> list:
     return surplus
 
 
+def _records_from(name: str, itinerary: Itinerary) -> list:
+    """The records this document contributed to.
+
+    A trip sent as several files is held to each file separately: the outbound's
+    confirmation says nothing about the return, and that is not evidence that
+    the return was invented. A record whose document is not in the itinerary
+    could have come from any of them, so it counts for all.
+    """
+    known = set(itinerary.source_text)
+    return [
+        record
+        for record in itinerary.records
+        if name in (files := {record.provenance.source_file, *record.provenance.also_in})
+        or not files & known
+    ]
+
+
 def run(itinerary: Itinerary, barcode_payloads=None, pages: int = 0) -> Itinerary:
     if not itinerary.source_text:
         return itinerary
 
     for name, text in itinerary.source_text.items():
-        missing = missing_journeys(text, itinerary.records, barcode_payloads, pages)
+        records = _records_from(name, itinerary)
+        if not records and len(itinerary.source_text) > 1:
+            continue  # Reported when the file was read; the others are not to blame.
+        missing = missing_journeys(text, records, barcode_payloads, pages)
         if not missing:
             continue
 
@@ -153,7 +173,7 @@ def run(itinerary: Itinerary, barcode_payloads=None, pages: int = 0) -> Itinerar
         # On every record, not just the itinerary: an itinerary-level issue
         # does not hold anything back, and the whole point is that a document
         # with a dropped leg must not be promoted unreviewed.
-        for record in itinerary.records:
+        for record in records:
             record.add_issue(
                 IssueLevel.WARN,
                 "itinerary.leg_possibly_missing",
@@ -163,7 +183,7 @@ def run(itinerary: Itinerary, barcode_payloads=None, pages: int = 0) -> Itinerar
             )
 
     for name, text in itinerary.source_text.items():
-        for record in unnamed_journeys(text, itinerary.records):
+        for record in unnamed_journeys(text, _records_from(name, itinerary)):
             carrier = (
                 getattr(record, "carrier", None) or getattr(record, "operator", None) or ""
             )

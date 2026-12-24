@@ -22,8 +22,9 @@ day — is folded together.
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
-from .pipeline import TRUST, _merge_pair
+from .pipeline import _merge_pair, trust
 from .render import start_local
 from .schema import FlightRecord, Itinerary, Record, TrainRecord
 from .validate import coherence, completeness
@@ -38,6 +39,19 @@ def describe(sources: list[str]) -> str:
         return sources[0]
     shown = ", ".join(sources[:3])
     return f"{len(sources)} documents ({shown}{', …' if len(sources) > 3 else ''})"
+
+
+def unique_name(name: str, taken: list[str]) -> str:
+    """The name, numbered if another document in the batch already has it.
+
+    A document's text is kept under its name, and phones call every picture
+    "image.jpg". The ending stays, because it says how to read the file.
+    """
+    path, number, unique = Path(name), 1, name
+    while unique in taken:
+        number += 1
+        unique = f"{path.stem} ({number}){path.suffix}"
+    return unique
 
 
 def _designator(record: Record) -> tuple | None:
@@ -103,9 +117,7 @@ def combine(itineraries: list[Itinerary], existing_events: list | None = None) -
             # as the base, so a conflict resolves the same way it would inside
             # a single file.
             held = combined.records[position]
-            if TRUST.get(candidate.provenance.extractor, 0) > TRUST.get(
-                held.provenance.extractor, 0
-            ):
+            if trust(candidate) > trust(held):
                 combined.records[position] = _merge_pair(candidate, held, combined)
             else:
                 _merge_pair(held, candidate, combined)

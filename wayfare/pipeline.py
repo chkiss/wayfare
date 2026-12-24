@@ -64,6 +64,16 @@ TRUST = {
     "llm": 1,
 }
 
+
+def trust(record: Record) -> int:
+    """How far to believe a record, by the best source that contributed to it.
+
+    A merged record names every source it came from ("barcode+llm"), and is as
+    good as the best of them rather than unknown.
+    """
+    return max(TRUST.get(part, 0) for part in record.provenance.extractor.split("+"))
+
+
 #: Labels the barcode contents where they are appended to the OCR text, so the
 #: model can tell machine-written data from what was read off the pixels.
 BARCODE_HEADING = "--- barcode contents (machine-written, not OCR) ---"
@@ -421,6 +431,8 @@ def _process(
 ) -> Itinerary:
     itinerary = Itinerary()
     candidates: list[Record] = []
+    for note in ingested.notes:
+        itinerary.add_issue(IssueLevel.WARN, "ingest.not_all_read", note, "ingest")
 
     # 1. Barcodes: certain, and available from both images and printed payloads.
     payloads = barcode_extractor.scan_images(ingested.image_paths)
@@ -455,8 +467,9 @@ def _process(
     # 1b. The page may simply say what the booking is, in schema.org markup.
     # Read before everything else that interprets: this is the operator's own
     # statement, in this application's own vocabulary.
-    if structured.looks_like_structured(ingested.text):
-        from_markup = structured.extract(ingested.text, ingested.source_file)
+    markup = f"{ingested.markup}\n{ingested.text}"
+    if structured.looks_like_structured(markup):
+        from_markup = structured.extract(markup, ingested.source_file)
         candidates.extend(from_markup)
         if from_markup:
             itinerary.add_issue(
@@ -697,8 +710,7 @@ def _is_placeholder_time(when: LocalTime | None) -> bool:
 
 def _merge_pair(primary: Record, secondary: Record, itinerary: Itinerary) -> Record:
     """Fold `secondary` into the more trustworthy `primary`."""
-    primary_trust = TRUST.get(primary.provenance.extractor, 0)
-    secondary_trust = TRUST.get(secondary.provenance.extractor, 0)
+    primary_trust, secondary_trust = trust(primary), trust(secondary)
 
     for field in primary.model_fields:
         if field in {"kind", "issues", "provenance", "extraction_confidence"}:
@@ -737,8 +749,21 @@ def _merge_pair(primary: Record, secondary: Record, itinerary: Itinerary) -> Rec
         issue for issue in secondary.issues if issue.code != "barcode.time_not_encoded"
     )
     primary.provenance.extractor = "+".join(
-        dict.fromkeys([primary.provenance.extractor, secondary.provenance.extractor])
+        dict.fromkeys(
+            primary.provenance.extractor.split("+") + secondary.provenance.extractor.split("+")
+        )
     )
+    primary.provenance.also_in = [
+        name
+        for name in dict.fromkeys(
+            [
+                *primary.provenance.also_in,
+                secondary.provenance.source_file,
+                *secondary.provenance.also_in,
+            ]
+        )
+        if name != primary.provenance.source_file
+    ]
     primary.extraction_confidence = max(
         primary.extraction_confidence, secondary.extraction_confidence
     )
@@ -750,11 +775,7 @@ def _is_scalar(value) -> bool:
 
 
 def _merge(candidates: list[Record], itinerary: Itinerary) -> list[Record]:
-    ordered = sorted(
-        candidates,
-        key=lambda r: TRUST.get(r.provenance.extractor, 0),
-        reverse=True,
-    )
+    ordered = sorted(candidates, key=trust, reverse=True)
     merged: list[Record] = []
     for candidate in ordered:
         for existing in merged:
@@ -774,6 +795,14 @@ def _merge(candidates: list[Record], itinerary: Itinerary) -> list[Record]:
                 "The barcode gave the route and date but no time could be read from the "
                 "document, so this is currently set to midnight. Set the time before "
                 "promoting it.",
+                "pipeline",
+            )
+        elif isinstance(record, TrainRecord) and _is_placeholder_time(record.departure):
+            record.add_issue(
+                IssueLevel.WARN,
+                "leg.no_departure_time",
+                "Only the date of departure was read, so this is currently set to "
+                "midnight. Set the time before promoting it.",
                 "pipeline",
             )
     return merged

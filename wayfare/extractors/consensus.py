@@ -28,6 +28,7 @@ from __future__ import annotations
 import json
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from datetime import datetime
 
 from ..schema import FlightRecord, IssueLevel, LocalTime, Record, TrainRecord
@@ -122,7 +123,8 @@ def read(
     started = time.monotonic()
     pool = ThreadPoolExecutor(max_workers=len(models))
     try:
-        pending = {pool.submit(attempt, model) for model in models}
+        # A copy of the context each, so the caller's time limit reaches them.
+        pending = {pool.submit(copy_context().run, attempt, model) for model in models}
         deadline = None
 
         while pending and len(readings) < want:

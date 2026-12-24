@@ -105,12 +105,17 @@ def scan_images(paths: list[Path]) -> list[str]:
 
     if available():
         for path in paths:
-            proc = subprocess.run(
-                [cfg.zbarimg_bin, "--raw", "-q", "--nodbus", str(path)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            try:
+                proc = subprocess.run(
+                    [cfg.zbarimg_bin, "--raw", "-q", "--nodbus", str(path)],
+                    capture_output=True,
+                    text=True,
+                    errors="replace",
+                    check=False,
+                    timeout=30,
+                )
+            except subprocess.TimeoutExpired:
+                continue
             # zbarimg exits 4 when it simply found nothing; that is not an error.
             if proc.returncode not in (0, 4):
                 continue
@@ -171,7 +176,8 @@ def parse(payload: str, reference: date | None = None) -> list[BoardingPass]:
                 pnr=pnr,
                 origin=origin,
                 destination=destination,
-                carrier=carrier.rstrip("0123456789 ") or carrier,
+                # As printed: "B6", "S4" and "U2" are whole carrier codes.
+                carrier=carrier,
                 flight_number=flight_number.lstrip("0").rstrip() or flight_number.strip(),
                 flight_date=flight_date,
                 seat=seat.lstrip("0") or None,

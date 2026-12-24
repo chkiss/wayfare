@@ -23,6 +23,10 @@ from __future__ import annotations
 
 import json
 import re
+import time
+import unicodedata
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from difflib import SequenceMatcher
 
@@ -542,6 +546,34 @@ def _messages(text: str) -> list[dict]:
     ]
 
 
+#: When the caller stops waiting, on the monotonic clock. Unset means never.
+_deadline: ContextVar[float | None] = ContextVar("wayfare_model_deadline", default=None)
+
+
+@contextmanager
+def time_limit(seconds: float):
+    """Give every model call in this block one shared allowance of time.
+
+    One model may take minutes and several are tried in turn, while a caller
+    behind a proxy is cut off at a fixed point. Past it nobody is listening.
+    """
+    token = _deadline.set(time.monotonic() + seconds)
+    try:
+        yield
+    finally:
+        _deadline.reset(token)
+
+
+def _time_left(cfg) -> float:
+    deadline = _deadline.get()
+    if deadline is None:
+        return cfg.llm_timeout
+    left = min(cfg.llm_timeout, deadline - time.monotonic())
+    if left < 1:
+        raise LLMUnavailable("There was no time left to ask a model.")
+    return left
+
+
 def _post(model: str, text: str, cfg, messages: list[dict] | None = None) -> httpx.Response:
     """One request, to whichever endpoint this model belongs to.
 
@@ -578,7 +610,7 @@ def _post(model: str, text: str, cfg, messages: list[dict] | None = None) -> htt
         f"{base.rstrip('/')}/chat/completions",
         headers=headers,
         json=body,
-        timeout=cfg.llm_timeout,
+        timeout=_time_left(cfg),
     )
 
 
@@ -693,7 +725,10 @@ def _attempt(model: str, text: str, cfg, messages: list[dict] | None = None):
     """One model, reported the way modelchain expects: (value, error)."""
     try:
         response = _post(model, text, cfg, messages=messages)
+    except LLMUnavailable:
+        raise
     except Exception as exc:  # noqa: BLE001 - the next model may work
+        _time_left(cfg)  # Cut off by the caller's limit: not the model's fault.
         return None, f"{type(exc).__name__}: {exc}"
 
     if response.status_code in RETRYABLE:
@@ -929,6 +964,92 @@ def _verify_evidence(entry: dict, source_text: str) -> tuple[set[str], set[str],
         else:
             unsupported.add(field)
     return supported, unsupported, corrected
+
+
+#: A clock time as documents write it: 9:35, 09.35, 9h35, 0935, 9:35 pm, 935P, 9pm.
+_CLOCK = re.compile(
+    r"(?<!\d)(?:(\d{1,2})\s?[:.h時]\s?(\d{2})|(\d{1,2})(\d{2})|(\d{1,2})(?=\s?(?:h|時|[ap]\.?m)))"
+    r"(?!\d)(?:\s?([ap])(?:\.?\s?m\b|\b))?",
+    re.I,
+)
+_AFTERNOON = re.compile(r"(?<![a-z])(?:pm|p\.m)|\dp\b", re.I)
+
+
+def _clock_times(quote: str) -> set[tuple[int, int]]:
+    """Every hour and minute the quote could be stating."""
+    times = set()
+    if re.search(r"\bnoon\b", quote, re.I):
+        times.add((12, 0))
+    if re.search(r"\bmidnight\b", quote, re.I):
+        times.add((0, 0))
+    # "5:30 - 8:40pm" says pm once for both.
+    afternoon = bool(_AFTERNOON.search(quote))
+    for match in _CLOCK.finditer(quote):
+        hour = int(match[1] or match[3] or match[5])
+        minute = int(match[2] or match[4] or 0)
+        half = (match[6] or "").lower()
+        if hour > 24 or minute > 59:
+            continue
+        if half:
+            times.add((hour % 12 + (12 if half == "p" else 0), minute))
+            continue
+        times.add((hour % 24, minute))
+        if afternoon and hour < 12:
+            times.add((hour + 12, minute))
+    return times
+
+
+def _compact(value) -> str:
+    return "".join(char for char in str(value).casefold() if char.isalnum())
+
+
+def _names_airport(quote: str, code: str) -> bool:
+    """Does the quote give this airport's code, or a name it or its city has?"""
+    if re.search(rf"(?<![A-Za-z]){re.escape(code)}(?![A-Za-z])", quote, re.I):
+        return True
+    db = get_airport_db()
+    if not db.available:
+        return True  # No list of names to hold it to.
+    airport = db.get(code)
+    if airport is None:
+        return False
+
+    def words(text: str) -> set[str]:
+        plain = unicodedata.normalize("NFKD", text.casefold())
+        plain = "".join(char for char in plain if not unicodedata.combining(char))
+        return set(re.findall(r"[^\W\d_]{3,}", plain))
+
+    # Words that are in the name of half the airports in the world.
+    common = {"airport", "international", "regional", "intl", "the", "city", "aeroport", "flughafen"}
+    known = words(f"{airport.name} {airport.municipality} {airport.keywords}") - common
+    return bool(known & words(quote))
+
+
+def _differs_from_quote(field: str, value, quote: str) -> bool:
+    """Is the value something other than what its own quote says?
+
+    That the quote is on the page proves the quote. A model can copy "09:35"
+    faithfully and still answer 10:35, so the fields where one character is a
+    different booking are read out of the quote again and compared.
+    """
+    if field.endswith("_local"):
+        when = _parse_local(value)
+        if when is None or when.local.time() == datetime.min.time():
+            return False  # No time was claimed.
+        return (when.local.hour, when.local.minute) not in _clock_times(quote)
+    if field == "confirmation":
+        return _compact(value) not in _compact(quote)
+    if field == "number":
+        # "117" in "BA117", "BA 0117" and "B6117", but not in "1175" or "3117".
+        return not all(
+            re.search(rf"(?:^|\D|(?<![A-Za-z0-9])[A-Za-z]\d)0*{group}(?!\d)", quote)
+            for group in (digits.lstrip("0") for digits in re.findall(r"\d+", str(value)))
+            if group
+        )
+    if field in {"origin_iata", "destination_iata"}:
+        code = _iata(value)
+        return code is not None and not _names_airport(quote, code)
+    return False
 
 
 #: Shortest value accepted as its own quote. Long enough that a carrier
@@ -1180,6 +1301,22 @@ def _build_record(
             "Read through OCR noise for: "
             + ", ".join(sorted(corrected))
             + ". The value is close to the page but not identical to it.",
+            SOURCE,
+        )
+
+    evidence = entry.get("evidence") if isinstance(entry.get("evidence"), dict) else {}
+    differing = [
+        f"{field} is '{clean[field]}' but the document says '{evidence[field].strip()}'"
+        for field in sorted(supported)
+        if isinstance(evidence.get(field), str)
+        and evidence[field].strip()
+        and _differs_from_quote(field, clean[field], evidence[field])
+    ]
+    if differing:
+        record.add_issue(
+            IssueLevel.WARN,
+            "llm.value_differs_from_quote",
+            "Check against the document: " + "; ".join(differing) + ".",
             SOURCE,
         )
 

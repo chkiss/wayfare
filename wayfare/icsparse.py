@@ -25,6 +25,8 @@ class VEvent:
     start: datetime | date | None = None
     end: datetime | date | None = None
     start_tz: str | None = None
+    #: Its own zone, because a flight usually ends in a different one.
+    end_tz: str | None = None
     all_day: bool = False
     raw: dict[str, str] = field(default_factory=dict)
 
@@ -118,7 +120,7 @@ def parse(text: str) -> list[VEvent]:
             if name == "DTSTART":
                 current.start, current.all_day, current.start_tz = stamp, all_day, zone
             else:
-                current.end = stamp
+                current.end, current.end_tz = stamp, zone
 
     return events
 

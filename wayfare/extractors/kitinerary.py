@@ -95,6 +95,8 @@ def _parse_time(value) -> LocalTime | None:
     offset_suffix = None
     if len(cleaned) > 6 and (cleaned[-6] in "+-") and cleaned[-3] == ":":
         offset_suffix, cleaned = cleaned[-6:], cleaned[:-6]
+    if not zone and (cleaned.endswith("Z") or offset_suffix in {"+00:00", "-00:00"}):
+        zone = "UTC"  # An instant, not a local time. The resolver converts it.
     cleaned = cleaned.rstrip("Z")
 
     for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):

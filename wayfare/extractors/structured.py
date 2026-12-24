@@ -44,9 +44,9 @@ from ..schema import (
 #: The block the standard puts it in. Attributes vary in order and quoting, so
 #: the type is matched wherever it sits in the tag.
 _SCRIPT = re.compile(
-    r"<script\b[^>]*\btype\s*=\s*[\"']application/ld\+json[\"'][^>]*>(?P<body>.*?)</script>",
-    re.I | re.S,
+    r"<script\b[^<>]*\btype\s*=\s*[\"']application/ld\+json[\"'][^<>]*>", re.I
 )
+_SCRIPT_END = re.compile(r"</script\s*>", re.I)
 
 #: What each reservation type becomes here. Anything absent is not a booking.
 _RESERVATIONS = {
@@ -63,7 +63,7 @@ _HAS_MICRODATA = re.compile(r"\bitemscope\b", re.I)
 
 def looks_like_structured(text: str) -> bool:
     text = text or ""
-    return bool(_SCRIPT.search(text) or _HAS_MICRODATA.search(text))
+    return any(_blocks(text)) or bool(_HAS_MICRODATA.search(text))
 
 
 def extract(text: str, source_file: str) -> list[Record]:
@@ -88,10 +88,25 @@ def extract(text: str, source_file: str) -> list[Record]:
 # --- finding the markup -------------------------------------------------
 
 
+def _blocks(text: str) -> Iterable[str]:
+    """The contents of every such block, in one pass over the page.
+
+    As one pattern this searched to the end of the page again for each block
+    that was never closed.
+    """
+    position = 0
+    while (start := _SCRIPT.search(text, position)) is not None:
+        end = _SCRIPT_END.search(text, start.end())
+        if end is None:
+            return
+        yield text[start.end() : end.start()]
+        position = end.end()
+
+
 def _reservations(text: str) -> list[dict]:
     found: list[dict] = []
-    for block in _SCRIPT.finditer(text):
-        payload = _parse(block.group("body"))
+    for block in _blocks(text):
+        payload = _parse(block)
         for entry in _walk(payload):
             kind = _RESERVATIONS.get(str(entry.get("@type", "")).casefold())
             if kind:
@@ -357,6 +372,9 @@ def _time(value) -> LocalTime | None:
     so it is used to read the stamp and then dropped: an itinerary shows the
     traveller the time on the departure board, and the zone is resolved later
     from the place itself.
+
+    A zero offset is the exception. It is how an instant is written, not how a
+    departure board reads, so it is kept as UTC for the resolver to convert.
     """
     text = _text(value)
     if not text:
@@ -370,4 +388,5 @@ def _time(value) -> LocalTime | None:
         stamp = datetime.fromisoformat(text)
     except ValueError:
         return None
-    return LocalTime(local=stamp.replace(tzinfo=None))
+    utc = stamp.tzinfo is not None and not stamp.utcoffset()
+    return LocalTime(local=stamp.replace(tzinfo=None), timezone="UTC" if utc else None)

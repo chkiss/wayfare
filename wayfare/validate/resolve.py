@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from datetime import timezone
+from zoneinfo import ZoneInfo
+
 from ..airports import get_airport_db
 from ..schema import (
     FlightRecord,
@@ -263,6 +266,45 @@ def _apply_zone(when: LocalTime | None, place: Place | None) -> None:
         when.timezone = place.timezone
 
 
+def _from_utc(record, when: LocalTime | None, place: Place | None) -> None:
+    """Turn a time stated in UTC into the clock time at the place.
+
+    Some publishers write a real instant and some put a "Z" on what is really
+    the local time, and the stamp alone does not say which. So wherever the
+    conversion changes the hour, a person is asked. A calendar attachment is
+    held to its standard, where a "Z" does mean UTC.
+    """
+    if when is None or when.timezone != "UTC":
+        return
+    exact = "ics" in record.provenance.extractor.split("+")
+    zone = place.timezone if place is not None else None
+    if not zone:
+        if not exact:
+            record.add_issue(
+                IssueLevel.WARN,
+                "time.stated_in_utc",
+                f"The document gives {when.local:%H:%M} in UTC and the local timezone is not "
+                "known. Set the local time before adding this to your calendar.",
+                SOURCE,
+            )
+        return
+
+    stated = when.local
+    try:
+        moved = stated.replace(tzinfo=timezone.utc).astimezone(ZoneInfo(zone))
+    except (KeyError, ValueError, OSError):  # an unknown zone name is a KeyError
+        return
+    when.local, when.timezone = moved.replace(tzinfo=None), zone
+    if when.local != stated and not exact:
+        record.add_issue(
+            IssueLevel.WARN,
+            "time.converted_from_utc",
+            f"The document gives {stated:%H:%M} in UTC, which is {when.local:%H:%M} at "
+            f"{place.label()}. Check it against the ticket.",
+            SOURCE,
+        )
+
+
 def run(itinerary: Itinerary) -> Itinerary:
     for record in itinerary.records:
         places: list[tuple[Place | None, LocalTime | None]] = []
@@ -289,6 +331,7 @@ def run(itinerary: Itinerary) -> Itinerary:
                     record.issues.extend(_code_from_name(place))
                 record.issues.extend(_resolve_place(place))
                 record.issues.extend(_resolve_by_name(place))
+            _from_utc(record, when, place)
             _apply_zone(when, place)
 
         _flag_missing_zone(record)

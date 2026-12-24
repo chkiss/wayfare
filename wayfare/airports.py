@@ -41,6 +41,8 @@ class Airport:
     latitude: float
     longitude: float
     kind: str = "small_airport"
+    #: Other names it goes by, comma-separated: "PAR, Roissy Airport".
+    keywords: str = ""
 
     @property
     def rank(self) -> int:
@@ -102,6 +104,7 @@ class AirportDB:
                     latitude=lat,
                     longitude=lon,
                     kind=row.get("type") or "small_airport",
+                    keywords=(row.get("keywords") or "").strip(),
                 )
         self._by_iata = table
         return table

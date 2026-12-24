@@ -20,7 +20,10 @@ hotel. A small free model does that reliably.
 model has to return the exact substring it took the value from. Each quote is
 checked against the extracted text, and any field it cannot quote is thrown away
 before a record is even built. A model that invents a departure time cannot
-produce evidence for it, so the invention never reaches your calendar.
+produce evidence for it, so the invention never reaches your calendar. Times,
+flight numbers, booking references and airport codes are then compared with
+their own quotes. If "09:35" was quoted and 10:35 was answered, the event waits
+for you.
 
 **A document can be read twice, and compared.** Quoting catches a wrong value,
 but the usual failure of a free model is an *absent* one: a flight number left

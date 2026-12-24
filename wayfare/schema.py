@@ -109,6 +109,8 @@ class Provenance(BaseModel):
     extractor: str
     #: Original filename as uploaded, or "-" for pasted text.
     source_file: str = "-"
+    #: Other documents merged into this record, when it was read from several.
+    also_in: list[str] = Field(default_factory=list)
     #: SHA-256 of the extracted text, so identical inputs are detectable.
     text_sha256: str | None = None
     #: Mean OCR character confidence, 0..1, when OCR was involved.

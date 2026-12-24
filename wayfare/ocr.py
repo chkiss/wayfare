@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import csv
 import io
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -32,6 +33,14 @@ class OCRUnavailable(RuntimeError):
     """Raised when tesseract is not installed."""
 
 
+class OCRTimeout(OCRUnavailable):
+    """Raised when one page took too long to read."""
+
+
+#: Longest one page may take. An ordinary one needs a few seconds.
+PAGE_SECONDS = 90
+
+
 def available() -> bool:
     return shutil.which(get_config().tesseract_bin) is not None
 
@@ -44,12 +53,19 @@ def run_ocr(image_path: Path, languages: str = "eng") -> OCRResult:
             f"'{cfg.tesseract_bin}' not found. Install tesseract-ocr, or set WAYFARE_TESSERACT."
         )
 
-    proc = subprocess.run(
-        [cfg.tesseract_bin, str(image_path), "stdout", "-l", languages, "tsv"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    try:
+        proc = subprocess.run(
+            [cfg.tesseract_bin, str(image_path), "stdout", "-l", languages, "tsv"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=PAGE_SECONDS,
+            # Its own threads fight each other on a busy machine: measured at
+            # 8 seconds a page with one, and over 100 with the default four.
+            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise OCRTimeout(f"tesseract took over {PAGE_SECONDS} seconds on one page.") from exc
     if proc.returncode != 0:
         raise OCRUnavailable(f"tesseract failed: {proc.stderr.strip()[:300]}")
 
