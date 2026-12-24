@@ -27,6 +27,10 @@ ExecStart=%h/programoj/wayfare/.venv/bin/wayfare serve --host 127.0.0.1 --port 8
 Restart=on-failure
 RestartSec=5
 
+# A document made to be expensive takes this service down, not the server.
+MemoryMax=2G
+TasksMax=256
+
 # The service only ever needs its own state and secrets. The secrets
 # directory is writable because the OAuth flow stores the refresh token there
 # at runtime; everything else in the home directory stays read-only.

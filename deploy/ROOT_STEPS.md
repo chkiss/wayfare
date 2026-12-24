@@ -41,6 +41,11 @@ sudo ln -s /etc/nginx/sites-available/wayfare.example.com.conf /etc/nginx/sites-
 sudo nginx -t && sudo systemctl reload nginx
 ```
 
+On a server that already has the TLS block, do not copy the vhost over it:
+certbot's lines would go with it. Copy the changed lines into the installed file
+instead, then run `sudo nginx -t` before reloading. Install `wayfare-limit.conf`
+first, because the vhost uses both zones it declares.
+
 The hostname must already resolve to this server before the next step.
 
 ## 3. TLS
