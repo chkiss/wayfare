@@ -217,10 +217,10 @@
 
 <h2>Reading documents</h2>
 <p class="sub" style="margin-bottom:1rem">
-  Barcodes and PDFs with a text layer are read on this server alone. A
-  screenshot without a barcode needs a model to work out which numbers are the
-  flight. It only ever sees extracted text, never the image, so a free model
-  is enough.
+  Boarding-pass barcodes can be read without a model. Most other documents need
+  one to work out which numbers are the flight. Once a model is set up, the
+  extracted text of every document is sent to it, including those with a
+  barcode. The image is never sent, so a free model is enough.
 </p>
 
 <form class="card" method="post" action="/setup/model">

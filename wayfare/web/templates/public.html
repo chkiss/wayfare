@@ -21,17 +21,20 @@
       Text is extracted from an uploaded document on this server. Airport
       codes, timezones and distances are checked against an offline database,
       so an impossible departure time or a hotel booked before the flight lands
-      is caught rather than written to a calendar. Events are created on a
-      quarantine calendar first; only those passing every check move to the
-      real one, and every write can be undone.
+      is caught before it reaches your main calendar. Events are created on a
+      quarantine calendar first. They move to the main one when they pass every
+      check, or when the owner approves them. Creating and moving an event can
+      both be undone.
     </p>
   </div>
 
   <div class="card">
     <strong>Who can use it</strong>
     <p class="reason">
-      Only the person holding this instance's access token. There is no public
-      sign-up, and it acts on one Google account — the owner's.
+      The owner, and any program the owner gives a submit-only token. That
+      token can send documents and read back what came of its own submissions.
+      There is no public sign-up, and it acts on one Google account, the
+      owner's.
     </p>
   </div>
 
@@ -43,9 +46,11 @@
   <div class="card">
     <strong>The short version</strong>
     <p class="reason">
-      This is a single-user, self-hosted instance. Your data stays on this
-      server and is shared with nobody. There is no analytics, no advertising,
-      no tracking, and nothing is sold or transferred to anyone.
+      This is a single-user, self-hosted instance. Records of what you submit
+      are stored on this server, and the events go to your Google Calendar. If
+      the owner has set up a language model, the text of your documents is
+      sent to its provider. There is no analytics, no advertising and no
+      tracking, and nothing is sold.
     </p>
   </div>
 
@@ -55,19 +60,31 @@
       With your permission it uses the Google Calendar API to:
     </p>
     <ul class="issues">
+      <li>
+        find its quarantine calendar in your list of calendars, or create it;
+      </li>
       <li>create calendar events from the booking documents you give it;</li>
       <li>
-        move an event from the quarantine calendar to your main calendar once
-        you approve it;
+        move an event from the quarantine calendar to your main calendar, when
+        it passes every check or when you approve it;
       </li>
       <li>
-        read events in the days surrounding a booking, solely to warn you that
-        a booking may already be on your calendar.
+        read, correct or delete the events it created, when you ask it to;
+      </li>
+      <li>
+        read the events on your main calendar from two days before a trip to
+        two days after it, solely to warn you that a booking may already be
+        there;
+      </li>
+      <li>
+        read your calendar's timezone, to set event times, and your account's
+        email address, to show you which account is connected.
       </li>
     </ul>
     <p class="reason">
-      It does not read your calendar for any other purpose, and it never
-      transmits your calendar data off this server.
+      It does not read your calendar for any other purpose. Your other events
+      are not stored here, only the warning if a booking matches one. Nothing
+      read from your calendar is sent to a third party.
     </p>
   </div>
 
@@ -75,31 +92,57 @@
     <strong>What is stored, and where</strong>
     <ul class="issues">
       <li>
-        <strong>The Google credential.</strong> A refresh token, stored on this
-        server with owner-only file permissions, so the app can act on your
-        calendar without asking you to sign in again.
+        <strong>The Google credential.</strong> The tokens Google issues when
+        you sign in, stored on this server with owner-only file permissions, so
+        the app can act on your calendar without asking you to sign in again.
       </li>
       <li>
-        <strong>Uploaded documents.</strong> Held in a temporary directory only
-        while being read, then deleted. The extracted text is not kept; a
-        one-way hash of it is, so a document submitted twice can be recognised.
+        <strong>Uploaded documents.</strong> Held on this server until they
+        have been read, then deleted. A file that is added on the page and
+        never read is deleted the next time a file is added there, once it is
+        more than six hours old.
       </li>
       <li>
-        <strong>A record of each submission.</strong> What was extracted, which
-        checks passed, and the identifiers of the events created — kept so you
-        can review and undo them.
+        <strong>A record of each submission.</strong> The file names, the text
+        read from the documents, the bookings found in it, which checks passed,
+        and the identifiers of the events created. It is kept so you can check
+        a booking against its source, and review and undo events. A one-way
+        hash of what you sent is kept with it, so the same submission sent
+        twice can be recognised.
+      </li>
+      <li>
+        <strong>A log of calendar changes.</strong> The titles and identifiers
+        of the events this app created, moved, corrected or deleted, so it can
+        undo what it did.
+      </li>
+      <li>
+        <strong>Server logs.</strong> The network address and page of each
+        request.
       </li>
     </ul>
+    <p class="reason">
+      Submission records and the log of calendar changes are never deleted
+      automatically. Discarding or undoing an event changes the calendar and
+      leaves the record here. The records go when their files are deleted from
+      the server.
+    </p>
   </div>
 
   <div class="card">
     <strong>Third parties</strong>
     <p class="reason">
-      When a document has no barcode and no embedded text, the extracted
-      <em>text</em> may be sent to the language model provider configured by
-      the instance owner, to work out which parts of it describe a flight. No
-      image, no calendar data and no credential is ever sent. If no model is
-      configured, this does not happen at all.
+      If the owner has set up a language model, the <em>text</em> of every
+      document is sent to its provider, to work out which parts of it describe
+      a booking. This includes documents with a barcode or embedded text, text
+      you paste, and what is read from barcodes that are not boarding passes.
+      More than one provider may be asked. The image or file itself, your
+      calendar data and your Google credential are never sent. If no model is
+      set up, no text is sent.
+    </p>
+    <p class="reason">
+      The owner can also turn on a flight schedule check. It sends the flight
+      number and date to a schedule service (AeroDataBox). It is off unless
+      the owner turns it on.
     </p>
   </div>
 
@@ -110,7 +153,8 @@
       <a target="_blank" rel="noopener"
          href="https://myaccount.google.com/permissions">third-party access</a>
       page. To erase what is held here, delete the instance's state and secrets
-      directories on the server, or ask the owner to.
+      directories on the server, or ask the owner to. Events already on your
+      calendar stay there until you delete them.
     </p>
   </div>
 

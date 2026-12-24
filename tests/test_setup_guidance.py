@@ -130,6 +130,16 @@ def test_the_privacy_page_states_what_google_data_is_used_for(client):
     assert "myaccount.google.com/permissions" in page
 
 
+def test_the_privacy_page_says_what_is_kept_and_what_is_sent(client):
+    """Google holds this page as the app's policy, so it has to match the code."""
+    page = " ".join(client.get("/privacy", headers=HTML).text.split())
+    assert "the text read from the documents" in page
+    assert "never deleted automatically" in page
+    assert "documents with a barcode or embedded text" in page
+    assert "extracted text is not kept" not in page
+    assert "shared with nobody" not in page
+
+
 def test_console_links_are_pinned_to_the_client_project(client, monkeypatch):
     """The console opens whichever project you last used, not necessarily this one."""
     monkeypatch.setattr(

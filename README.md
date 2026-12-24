@@ -87,7 +87,9 @@ Nothing, and it stays that way. OCR, barcode decoding, the airport database and
 every validator are local and free. The one component that talks to a paid-ish
 service is the model backend, which is an OpenAI-compatible endpoint you choose.
 A free tier is adequate, because the model is only classifying text that a
-deterministic tool already extracted.
+deterministic tool already extracted. With a model set up, the text of every
+document goes to its provider, including documents with a barcode. The text also
+stays on your server, in the submission's record, until you delete the file.
 
 The live flight-schedule check is the exception, and it is optional. Turned on,
 it confirms that the flight number really does fly at that time. Turned off (the
