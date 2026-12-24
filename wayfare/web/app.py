@@ -16,7 +16,7 @@ sitting in a quarantine calendar.
 
 from __future__ import annotations
 
-import asyncio
+import hashlib
 import secrets
 import time
 import shutil
@@ -27,6 +27,7 @@ from typing import Literal
 from urllib.parse import quote
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.templating import Jinja2Templates
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -45,6 +46,7 @@ from ..calendar_api import (
 from ..config import get_config
 from ..extractors import barcode as barcode_extractor
 from ..extractors import llm as llm_extractor
+from ..files import locked
 from ..ocr import available as ocr_available
 from ..pipeline import process_file, process_text
 from ..schema import IssueLevel, Itinerary
@@ -65,6 +67,8 @@ HTTP_HEADINGS = {
     400: "That submission had nothing in it",
     404: "Not found",
     413: "That file is too big",
+    429: "Busy",
+    502: "Google Calendar did not do that",
     503: "Not set up yet",
 }
 
@@ -72,6 +76,7 @@ HTTP_SUGGESTIONS = {
     400: "If you came back to this page after submitting, the files were already "
     "read and cleared. Add them again and they will upload as you do.",
     413: "Booking documents are small. Twenty megabytes is the limit per file.",
+    502: "Nothing was marked as done. Go back and try again.",
     503: "Finish connecting a calendar on the setup page, then try again.",
 }
 
@@ -96,7 +101,7 @@ def _http_exception(request: Request, exc: StarletteHTTPException):
         )
         return response
 
-    if exc.status_code == 403 and wants_html:
+    if exc.status_code == 403 and wants_html and exc.detail != CROSS_SITE:
         return TEMPLATES.TemplateResponse(
             request,
             "login.html",
@@ -120,9 +125,12 @@ def _http_exception(request: Request, exc: StarletteHTTPException):
                 "suggestion": HTTP_SUGGESTIONS.get(exc.status_code),
             },
             status_code=exc.status_code,
+            headers=exc.headers,
         )
 
-    return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail})
+    return JSONResponse(
+        status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers
+    )
 
 
 @app.exception_handler(NotAuthorised)
@@ -132,10 +140,34 @@ def _not_authorised(request: Request, exc: NotAuthorised):
     Reported as 503 so an agent's error table tells it to stop and ask a human
     rather than retrying a request that cannot succeed.
     """
-    return JSONResponse(
-        status_code=503,
-        content={"detail": f"Calendar access is not set up: {exc}"},
+    return _http_exception(
+        request, StarletteHTTPException(503, f"Calendar access is not set up: {exc}")
     )
+
+
+@app.exception_handler(CalendarError)
+def _calendar_error(request: Request, exc: CalendarError):
+    """Google refused or could not be reached. Nothing here was marked done."""
+    return _http_exception(request, StarletteHTTPException(502, str(exc)))
+
+
+#: Everything is inline in these pages, so inline has to be allowed. What this
+#: still stops is a page loading or sending anything to another address.
+CONTENT_POLICY = (
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; "
+    "img-src 'self' blob: data:; connect-src 'self'; form-action 'self'; "
+    "base-uri 'none'; frame-ancestors 'none'"
+)
+
+
+@app.middleware("http")
+async def _security_headers(request: Request, call_next):
+    response = await call_next(request)
+    # Itineraries, and pages that differ by who is signed in.
+    response.headers.setdefault("Cache-Control", "no-store")
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("Content-Security-Policy", CONTENT_POLICY)
+    return response
 
 
 def _authenticate(request: Request) -> Scope:
@@ -155,14 +187,48 @@ def _authenticate(request: Request) -> Scope:
         presented = header[7:].strip()
     if presented is None:
         presented = request.cookies.get("wayfare_token")
+        # A browser sends the cookie whoever wrote the page. A bearer token is
+        # only ever sent on purpose.
+        if presented:
+            _refuse_other_sites(request)
 
     if presented:
-        if owner_token and secrets.compare_digest(presented, owner_token):
+        if owner_token and _same(presented, owner_token):
             return "owner"
-        if agent_token and secrets.compare_digest(presented, agent_token):
+        if agent_token and _same(presented, agent_token):
             return "agent"
 
     raise HTTPException(status_code=401, detail="Bad or missing token.")
+
+
+def _same(presented: str, expected: str) -> bool:
+    """compare_digest, for text that may not be ASCII."""
+    return secrets.compare_digest(
+        presented.encode("utf-8", "surrogatepass"), expected.encode("utf-8", "surrogatepass")
+    )
+
+
+CROSS_SITE = "That request came from another site, so it was not carried out."
+
+
+def _refuse_other_sites(request: Request) -> None:
+    """Let only this site's own pages change anything.
+
+    The cookie's SameSite rule lets sibling subdomains through; this does not.
+    """
+    if request.method in {"GET", "HEAD", "OPTIONS"}:
+        return
+    site = request.headers.get("sec-fetch-site")
+    if site:
+        allowed = site in {"same-origin", "none"}
+    else:
+        # An older browser, or a script using the cookie. "null" is what a page
+        # sends under the no-referrer policy nginx sets here, so it is not proof
+        # of another site.
+        origin = request.headers.get("origin")
+        allowed = origin in {None, "null", _origin(request)}
+    if not allowed:
+        raise HTTPException(status_code=403, detail=CROSS_SITE)
 
 
 def require_any(request: Request) -> Scope:
@@ -186,7 +252,7 @@ def require_owner(request: Request) -> Scope:
 def home(request: Request):
     cfg = get_config()
     token = request.cookies.get("wayfare_token")
-    authorised = bool(token and cfg.owner_token and secrets.compare_digest(token, cfg.owner_token))
+    authorised = bool(token and cfg.owner_token and _same(token, cfg.owner_token))
     if not authorised:
         return TEMPLATES.TemplateResponse(request, "login.html", {"error": None, "next": "/"})
 
@@ -259,8 +325,9 @@ def terms_page(request: Request):
 
 @app.post("/login")
 def login(request: Request, token: str = Form(...), next: str = Form("/")):
+    _refuse_other_sites(request)
     cfg = get_config()
-    if not cfg.owner_token or not secrets.compare_digest(token, cfg.owner_token):
+    if not cfg.owner_token or not _same(token, cfg.owner_token):
         return TEMPLATES.TemplateResponse(
             request,
             "login.html",
@@ -357,6 +424,7 @@ async def submit_form(
     staged: list[str] = Form(default_factory=list),
     text: str = Form(""),
     background: str = Form(""),
+    again: str = Form(""),
 ):
     session = _staging_session(request)
     try:
@@ -386,14 +454,9 @@ async def submit_form(
         # batch is mostly spent waiting on free models, and a browser given
         # nothing to show says "Sending request", which is both finished and
         # unhelpful.
-        return await _submit_in_background(request, upload, text, held, session)
+        return await _submit_in_background(upload, text, held, session, bool(again))
 
-    try:
-        submission = await _run_submission(upload, text, allow_promote=True, staged=held)
-    except HTTPException:
-        raise
-    except NotAuthorised as exc:
-        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    result = await _submit_now(upload, text, held=held, allow_promote=True, again=bool(again))
 
     # The batch has been read; keeping the bytes would only mean the next one
     # starts with the last trip still attached.
@@ -401,7 +464,7 @@ async def submit_form(
         staging.clear(session)
 
     response = TEMPLATES.TemplateResponse(
-        request, "result.html", {"submission": submission.to_dict()}
+        request, "result.html", {"submission": result.data, "reused": result.reused}
     )
     response.delete_cookie("wayfare_batch")
     return response
@@ -415,44 +478,40 @@ class _Held:
         self.name = name
 
 
-async def _submit_in_background(request, uploads, text: str, held: list, session: str):
+async def _submit_in_background(uploads, text: str, held: list, session: str, again: bool):
     """Take the batch now, work on it in a thread, and hand back a job to watch.
 
     The files have to be read here, while the request is still open: the
     browser's connection closes as soon as this returns, and its temporary
     files go with it.
     """
-    files = [f for f in uploads if f is not None and f.filename]
-    workdir: Path | None = None
-    items = list(held)
-
-    if files:
-        workdir = Path(tempfile.mkdtemp(prefix="wayfare-job-"))
-        for upload in files:
-            payload = await upload.read()
-            if len(payload) > MAX_UPLOAD_BYTES:
-                shutil.rmtree(workdir, ignore_errors=True)
-                raise HTTPException(status_code=413, detail=f"'{upload.filename}' is too large.")
-            path = workdir / Path(upload.filename).name
-            path.write_bytes(payload)
-            items.append(_Held(path, upload.filename))
-
-    if not items and not text.strip():
-        if workdir:
-            shutil.rmtree(workdir, ignore_errors=True)
-        raise HTTPException(status_code=400, detail="Send at least one file, or some text.")
+    workdir = Path(tempfile.mkdtemp(prefix="wayfare-job-"))
+    try:
+        items = [*held, *await _receive(uploads, workdir)]
+        if not items and not text.strip():
+            raise HTTPException(status_code=400, detail=NOTHING_SENT)
+    except BaseException:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
 
     job = progress.start(total=len(items) + (1 if text.strip() else 0))
 
     def work() -> None:
         token = progress.bind(job)
-        started = time.monotonic()
         try:
-            submission = asyncio.run(
-                _run_submission([], text, allow_promote=True, staged=items)
-            )
-            store.note_duration(submission.submission_id, time.monotonic() - started)
-            progress.finish(job, submission.submission_id)
+            if not _slots.acquire(blocking=False):
+                # Queued rather than refused: the page is watching, and can wait.
+                progress.report("Waiting for another batch to finish")
+                _slots.acquire()
+            try:
+                started = time.monotonic()
+                result = _run_submission(items, text, allow_promote=True, again=again)
+                if not result.reused:
+                    store.note_duration(result.submission_id, time.monotonic() - started)
+            finally:
+                _slots.release()
+            job.reused = result.reused
+            progress.finish(job, result.submission_id)
             if session:
                 staging.clear(session)
         except HTTPException as exc:
@@ -463,8 +522,7 @@ async def _submit_in_background(request, uploads, text: str, held: list, session
             progress.fail(job, f"{type(exc).__name__}: {exc}")
         finally:
             progress.unbind(token)
-            if workdir:
-                shutil.rmtree(workdir, ignore_errors=True)
+            shutil.rmtree(workdir, ignore_errors=True)
 
     threading.Thread(target=work, daemon=True).start()
     return JSONResponse({"job": job.id, "since": job.since})
@@ -504,7 +562,10 @@ def latest_submission(
 
 @app.get("/submissions/{submission_id}", response_class=HTMLResponse)
 def submission_page(
-    request: Request, submission_id: str, scope: Scope = Depends(require_owner)
+    request: Request,
+    submission_id: str,
+    scope: Scope = Depends(require_owner),
+    reused: str = "",
 ):
     """The result of a submission, by id.
 
@@ -514,7 +575,9 @@ def submission_page(
     data = store.load(submission_id)
     if data is None:
         raise HTTPException(status_code=404, detail="No such submission.")
-    response = TEMPLATES.TemplateResponse(request, "result.html", {"submission": data})
+    response = TEMPLATES.TemplateResponse(
+        request, "result.html", {"submission": data, "reused": bool(reused)}
+    )
     response.delete_cookie("wayfare_batch")
     return response
 
@@ -539,6 +602,8 @@ def review_action(
             store.promote(submission_id, index)
         elif action == "discard":
             store.discard(submission_id, index)
+        elif action == "retry":
+            store.retry(submission_id, index)
         elif action == "amend":
             store.amend(submission_id, index, summary=summary, start=start, end=end)
             if then_promote:
@@ -694,7 +759,7 @@ def oauth_callback(request: Request, scope: Scope = Depends(require_owner)):
     """Where Google sends the browser back after consent."""
     expected = request.cookies.get("wayfare_oauth_state")
     presented = request.query_params.get("state")
-    if not expected or not presented or not secrets.compare_digest(expected, presented):
+    if not expected or not presented or not _same(expected, presented):
         # A mismatched state means this callback was not started here.
         return RedirectResponse(
             "/setup?message=" + quote("That sign-in did not start on this page. Try again."),
@@ -745,6 +810,7 @@ async def api_ingest(
     scope: Scope = Depends(require_any),
     upload: list[UploadFile] = File(default_factory=list),
     text: str = Form(""),
+    again: str = Form(""),
 ):
     """Submit one or more documents, a text snippet, or both.
 
@@ -754,23 +820,50 @@ async def api_ingest(
 
     An agent token always submits with promotion disabled, so everything it
     sends lands in the pending calendar regardless of how clean it looks.
+
+    The same input again within a day answers with the earlier submission, so
+    a client that gave up waiting can simply send it again. ``again=1`` reads
+    it afresh.
     """
-    submission = await _run_submission(upload, text, allow_promote=(scope == "owner"))
-    return JSONResponse(submission.to_dict())
+    result = await _submit_now(
+        upload,
+        text,
+        allow_promote=(scope == "owner"),
+        submitted_by=scope,
+        again=bool(again),
+    )
+    data = result.data if scope == "owner" else _for_agent(result.data)
+    return JSONResponse({**data, "already_submitted": result.reused})
 
 
 @app.get("/api/v1/submissions/{submission_id}")
 def api_submission(submission_id: str, scope: Scope = Depends(require_any)):
     data = store.load(submission_id)
-    if data is None:
+    # An agent reads back what it sent. Anything else does not exist for it,
+    # including submissions from before the sender was recorded.
+    if data is None or (scope != "owner" and data.get("submitted_by") != scope):
         raise HTTPException(status_code=404, detail="No such submission.")
-    return JSONResponse(data)
+    return JSONResponse(data if scope == "owner" else _for_agent(data))
+
+
+def _for_agent(data: dict) -> dict:
+    """A submission without what it says about the owner's calendar.
+
+    The duplicate warning would let an agent ask whether a given event exists.
+    """
+    records = [
+        {**r, "issues": [i for i in r["issues"] if i.get("code") != "record.possible_duplicate"]}
+        for r in data.get("records", [])
+    ]
+    return {**data, "records": records}
 
 
 @app.post("/api/v1/submissions/{submission_id}/records/{index}/promote")
 def api_promote(submission_id: str, index: int, scope: Scope = Depends(require_owner)):
     try:
         return JSONResponse(store.promote(submission_id, index))
+    except store.AmendError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except KeyError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
 
@@ -821,47 +914,153 @@ def _read_one(path: Path, name: str):
         return failed
 
 
-async def _run_submission(uploads, text: str, allow_promote: bool, staged: list | None = None):
-    """Ingest every input given, combine them into one trip, then commit.
+NOTHING_SENT = "Send at least one file, or some text."
+
+#: Batches read at the same time. Each one runs OCR and model calls, and the
+#: server is small.
+MAX_READING = 2
+_slots = threading.BoundedSemaphore(MAX_READING)
+
+#: How long a caller holding the connection open is made to wait, which has to
+#: end before nginx's proxy_read_timeout does. Models get what is left of it.
+ANSWER_WITHIN_SECONDS = 150.0
+
+
+class _Result:
+    """What a batch became: a new submission, or the one it already was."""
+
+    def __init__(self, submission=None, stored: dict | None = None) -> None:
+        self._submission = submission
+        self._stored = stored
+        self.reused = stored is not None
+
+    @property
+    def submission_id(self) -> str:
+        return self._stored["submission_id"] if self.reused else self._submission.submission_id
+
+    @property
+    def data(self) -> dict:
+        return self._stored if self.reused else self._submission.to_dict()
+
+
+async def _receive(uploads, workdir: Path) -> list[_Held]:
+    """Write uploaded files where the reader can get at them."""
+    items = []
+    for upload in uploads or []:
+        if upload is None or not upload.filename:
+            continue
+        payload = await upload.read()
+        if len(payload) > MAX_UPLOAD_BYTES:
+            raise HTTPException(status_code=413, detail=f"'{upload.filename}' is too large.")
+        # A folder each, because two files may well have the same name.
+        folder = workdir / str(len(items))
+        folder.mkdir()
+        path = folder / staging.safe_name(upload.filename)
+        path.write_bytes(payload)
+        items.append(_Held(path, upload.filename))
+    return items
+
+
+async def _submit_now(uploads, text: str, held: list | None = None, **options) -> _Result:
+    """Read a batch while the caller waits, without stopping everybody else."""
+    workdir = Path(tempfile.mkdtemp(prefix="wayfare-upload-"))
+    try:
+        items = [*(held or []), *await _receive(uploads, workdir)]
+        if not items and not text.strip():
+            raise HTTPException(status_code=400, detail=NOTHING_SENT)
+        if not _slots.acquire(blocking=False):
+            raise HTTPException(
+                status_code=429,
+                detail="Other documents are being read. Try again in a minute.",
+                headers={"Retry-After": "60"},
+            )
+
+        def work() -> _Result:
+            try:
+                with llm_extractor.time_limit(ANSWER_WITHIN_SECONDS):
+                    return _run_submission(items, text, **options)
+            finally:
+                _slots.release()
+                shutil.rmtree(workdir, ignore_errors=True)
+
+        # The thread outlives a caller who hangs up, and cleans up after itself.
+        return await run_in_threadpool(work)
+    except Exception:
+        shutil.rmtree(workdir, ignore_errors=True)
+        raise
+
+
+def _digest(items: list, text: str) -> str:
+    """The same for the same files and text, whatever they are called."""
+    parts = sorted(hashlib.sha256(item.path.read_bytes()).hexdigest() for item in items)
+    parts.append(hashlib.sha256(text.strip().encode("utf-8", "replace")).hexdigest())
+    return hashlib.sha256("\n".join(parts).encode()).hexdigest()
+
+
+def _run_submission(
+    items: list,
+    text: str,
+    allow_promote: bool,
+    submitted_by: Scope = "owner",
+    again: bool = False,
+) -> _Result:
+    """Read every input given, combine them into one trip, then commit.
 
     Files and pasted text are not alternatives. A round trip is normally two
     files, and a booking whose hotel came by email and whose flights came as
     boarding passes is three — the checks that pay for this tool only work if
     they arrive as one itinerary.
     """
-    if isinstance(uploads, UploadFile) or uploads is None:
-        uploads = [uploads] if uploads is not None else []
-    files = [f for f in uploads if f is not None and f.filename]
+    digest = _digest(items, text)
+    # Held for the whole reading, so a client that timed out and sent the same
+    # thing again waits for the first answer instead of making a second one.
+    with locked(f"input-{digest[:2]}"):
+        if not again:
+            earlier = store.find_identical(digest, submitted_by)
+            if earlier is not None:
+                return _Result(stored=earlier)
 
-    itineraries = []
-    sources = []
+        itineraries = []
+        sources: list[str] = []
+        for item in items:
+            name = batch.unique_name(item.name, sources)
+            itineraries.append(_read_one(item.path, name))
+            sources.append(name)
+        if text.strip():
+            name = batch.unique_name("pasted text", sources)
+            itineraries.append(process_text(text, name))
+            sources.append(name)
 
-    # Files already uploaded one at a time while the user was still choosing.
-    for item in staged or []:
-        itineraries.append(_read_one(item.path, item.name))
-        sources.append(item.name)
+        itinerary = batch.combine(itineraries, existing_events=[])
+        if submitted_by == "owner":
+            itinerary = _recheck_with_calendar(itinerary)
+        submission = store.commit(
+            itinerary,
+            batch.describe(sources),
+            allow_promote=allow_promote,
+            submitted_by=submitted_by,
+            input_sha256=digest,
+        )
+        if submitted_by != "owner":
+            _note_duplicates_for_the_owner(submission, itinerary)
+        return _Result(submission)
 
-    for upload in files:
-        payload = await upload.read()
-        if len(payload) > MAX_UPLOAD_BYTES:
-            raise HTTPException(status_code=413, detail=f"'{upload.filename}' is too large.")
 
-        with tempfile.TemporaryDirectory(prefix="wayfare-upload-") as tmp:
-            path = Path(tmp) / Path(upload.filename).name
-            path.write_bytes(payload)
-            itineraries.append(_read_one(path, upload.filename))
-        sources.append(upload.filename)
+def _note_duplicates_for_the_owner(submission, itinerary) -> None:
+    """Add the duplicate warnings to the stored copy only.
 
-    if text.strip():
-        itineraries.append(process_text(text, "pasted text"))
-        sources.append("pasted text")
-
-    if not itineraries:
-        raise HTTPException(status_code=400, detail="Send at least one file, or some text.")
-
-    itinerary = batch.combine(itineraries, existing_events=[])
-    itinerary = _recheck_with_calendar(itinerary)
-    return store.commit(itinerary, batch.describe(sources), allow_promote=allow_promote)
+    An agent's records wait for the owner anyway, so the warning changes
+    nothing for it, and it is not told what is on the calendar.
+    """
+    before = [len(record.issues) for record in itinerary.records]
+    _recheck_with_calendar(itinerary)
+    found = {
+        index: [issue.model_dump(mode="json") for issue in record.issues[count:]]
+        for index, (record, count) in enumerate(zip(itinerary.records, before))
+        if len(record.issues) > count
+    }
+    if found:
+        store.add_issues(submission.submission_id, found)
 
 
 def _calendar_context_safe(records) -> list:

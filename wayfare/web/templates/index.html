@@ -68,7 +68,12 @@
   </p>
   <p style="margin:1rem 0 .35rem"><label for="text">…and/or paste the confirmation text</label></p>
   <textarea id="text" name="text" placeholder="Paste a booking confirmation here."></textarea>
-  <p class="row" style="margin-top:.85rem"><button type="submit">Generate iCals</button></p>
+  <p class="row" style="margin-top:.85rem">
+    <button type="submit">Generate iCals</button>
+    <label style="margin:0; font-weight:400">
+      <input type="checkbox" name="again" value="1"> Start afresh, even if I sent this today
+    </label>
+  </p>
 
   {# Filled in by script while the server works. Hidden, and never shown at
      all, if the plain form post is what happens. #}
@@ -346,7 +351,7 @@
   // user was still choosing, and everything after the button is OCR and free
   // models. Left to itself the browser shows "Sending request" for all of it,
   // which describes the one part that is already over. So the batch is posted
-  // in the background and the server is asked, twice a second, what stage it
+  // in the background and the server is asked, every few seconds, what stage it
   // has reached.
   //
   // If any of this fails — no fetch, a refused poll, a browser that never runs
@@ -419,8 +424,11 @@
   // used to end the watch and report "Lost contact" over a job that was
   // running perfectly well — and then pressing the button again submitted a
   // batch the finished job had already cleared.
-  const POLL_MS = 500;
-  const GIVE_UP_AFTER = 20; // ~30s of silence, with the backoff below.
+  //
+  // nginx limits how often one address may ask. Twice a second got the polls
+  // refused on a slow batch, and then the result page with them.
+  const POLL_MS = 2500;
+  const GIVE_UP_AFTER = 8; // ~30s of silence, with the backoff below.
 
   function watch(id, since) {
     let misses = 0;
@@ -451,7 +459,8 @@
           if (job.error) return stop(job.error);
           if (job.done && job.submission_id) {
             say("Done");
-            window.location = "/submissions/" + job.submission_id;
+            window.location =
+              "/submissions/" + job.submission_id + (job.reused ? "?reused=1" : "");
             return;
           }
           say(job.phase);
@@ -472,7 +481,7 @@
   }
 
   // Losing the job is not losing the batch. Ask whether a submission newer
-  // than this one's start has landed, once a second, and go to it the moment
+  // than this one's start has landed, every two seconds, and go to it the moment
   // it does. How long to keep asking is the server's answer, measured from
   // submissions actually read on this machine rather than a guess about how
   // slow a free model is today.
@@ -494,8 +503,8 @@
             return;
           }
           say("Lost track of that batch — checking for the result (" + left + ")");
-          left -= 1;
-          setTimeout(look, 1000);
+          left -= 2;
+          setTimeout(look, 2000);
         })
         .catch(stopRecovery);
     };

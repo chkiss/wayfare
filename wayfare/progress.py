@@ -44,6 +44,8 @@ class Job:
     total: int = 0
     done: bool = False
     submission_id: str | None = None
+    #: The batch had been sent before, and this is that submission.
+    reused: bool = False
     #: Set when the work failed, so the page can say what went wrong rather
     #: than spinning until the user gives up.
     error: str | None = None
@@ -65,6 +67,7 @@ class Job:
             "total": self.total,
             "done": self.done,
             "submission_id": self.submission_id,
+            "reused": self.reused,
             "error": self.error,
             "status": self.status,
             "since": self.since,

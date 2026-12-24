@@ -43,6 +43,15 @@
   </details>
   {% endif %}
 
+  {% if record.status == "rejected"
+        and record.issues | selectattr("code", "equalto", "calendar.write_failed") | list %}
+  <div class="row" style="margin-top:.85rem">
+    <form method="post" action="/submissions/{{ submission_id }}/records/{{ index }}/retry">
+      <button type="submit">Try again</button>
+    </form>
+  </div>
+  {% endif %}
+
   {% if record.status == "pending" %}
   <div class="row" style="margin-top:.85rem">
     <form method="post" action="/submissions/{{ submission_id }}/records/{{ index }}/promote">

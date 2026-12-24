@@ -47,12 +47,29 @@ If you have a five-page itinerary PDF, send the PDF rather than five
 screenshots of it: the extractor reads a text layer far more accurately than
 it reads pixels.
 
+Attachments in an `.eml` file are read too, up to 10 per email. Only the first
+20 pages of a PDF are read. Anything left out is named in `itinerary_issues`:
+pass that on.
+
+## Sending it again
+
+If a request times out, send the same thing again. The same files and text
+within 24 hours return the earlier submission, with `"already_submitted": true`,
+and create nothing new. If the first request is still being read, the second
+waits for it.
+
+A submission is read afresh if the human discarded any of it, if nothing was
+found in it, or if Google refused part of it. To force a fresh reading, add
+`-F again=1`. That creates the events a second time, so do it only when the
+human asks.
+
 ## Reading the result
 
 ```json
 {
   "submission_id": "8f2a1c04d3e1",
   "source_file": "confirmation.png",
+  "already_submitted": false,
   "summary": { "promoted": 0, "pending": 1, "rejected": 0 },
   "records": [
     {
@@ -69,6 +86,9 @@ it reads pixels.
 `status` is `promoted`, `pending` or `rejected`. With an agent token it will
 never be `promoted`, because you are not permitted to promote.
 
+You can read a submission again at `/api/v1/submissions/<submission_id>`, if it
+was sent with the agent token. Any other id answers 404.
+
 ## Rules
 
 **Report the status you were given.** If a record came back `pending`, say it
@@ -84,7 +104,9 @@ the tool's whole design assumes the model in the loop might be.
 **Pass `rejected` records back to the human with the reason.** A rejection
 means the document contradicts itself or physics. That is information about
 the document, and usually means the screenshot was cropped, blurred, or is of
-something other than a booking.
+something other than a booking. The exception is an issue with the code
+`calendar.write_failed`: the document was fine and Google refused the event. The
+human can press "Try again" on the review page.
 
 **An empty result is not a success.** `"records": []` means nothing was
 extracted. Report that, and say which file it was, rather than moving on.
@@ -101,8 +123,10 @@ into logs, commit messages, or anywhere else outside the request itself.**
 | --- | --- | --- |
 | 401 | Token missing or wrong | Stop. Ask the human. Do not try another token. |
 | 403 | You attempted an owner-only action | Stop. That action is not available to you. |
-| 413 | File over 20 MB | Downscale an image, or send the original PDF. |
+| 413 | File over 20 MB, or a request over 60 MB | Downscale an image, or send the original PDF. |
+| 429 | Busy reading other documents | Wait the seconds given in `Retry-After`, then send it again. |
 | 400 | Neither a file nor text was sent | Check the form field names above. |
+| 504 | It took too long | Send the same thing again. See "Sending it again". |
 | 503 | Server not configured or Google auth expired | Stop. Ask the human. |
 
 Never retry a 401 or 403 with a different credential. Repeated failed

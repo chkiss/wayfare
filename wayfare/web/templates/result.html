@@ -10,6 +10,16 @@
   {{ submission.summary.rejected }} rejected
 </p>
 
+{% if reused %}
+<div class="card">
+  <strong>You already sent this</strong>
+  <p class="reason">
+    This is the earlier result, and nothing was added a second time. To read it
+    afresh, tick "Start afresh" on the form.
+  </p>
+</div>
+{% endif %}
+
 {% for record in submission.records %}
   {{ record_card(submission.submission_id, loop.index0, record) }}
 {% endfor %}
