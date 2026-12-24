@@ -426,3 +426,140 @@ def test_without_a_status_the_message_is_still_used():
 def test_the_status_is_recorded_on_the_attempt():
     result = run(["a"], lambda model: (None, StatusError(503, "down")))
     assert result.attempts[0].status == 503
+
+
+# --- refusals of a request, not of a model --------------------------------
+
+
+@pytest.mark.parametrize("status", [400, 413, 415, 422])
+def test_a_refused_request_does_not_condemn_the_model(status):
+    """One bad photo used to bench the only vision model for ever."""
+    assert classify_failure("Bad Request: invalid image data", status=status) == "temporary"
+    assert classify_failure("maximum context length exceeded", status=status) == "temporary"
+    assert classify_failure("quota exceeded", status=status) == "capped"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "model_not_found",
+        "acme/foo:free is not a valid model ID",
+        "The model `acme/foo` does not exist",
+        "Model acme/foo:free is not supported",
+        "model acme/foo has been deprecated",
+        "OpenCode's free tier can only be used in OpenCode",
+    ],
+)
+def test_a_400_about_the_model_is_still_gone(text):
+    assert classify_failure(text, status=400) == "gone"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "model acme/foo: temperature is not supported",
+        "This model is not supported with image input",
+        "unsupported image format",
+        "image not found in request",
+    ],
+)
+def test_a_400_that_only_mentions_a_model_is_temporary(text):
+    assert classify_failure(text, status=400) == "temporary"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["connection refused: upstream not found", "getaddrinfo failed: host not found"],
+)
+def test_a_connection_failure_is_never_gone(text):
+    assert classify_failure(text) == "temporary"
+
+
+# --- bookkeeping must not cost an answer ----------------------------------
+
+
+def test_a_failing_on_bench_does_not_lose_the_answer():
+    def broken(*args):
+        raise OSError("disk full")
+
+    with pytest.warns(UserWarning, match="disk full"):
+        result = run(
+            ["a", "b"],
+            lambda model: (None, "503") if model == "a" else ("answer", None),
+            on_bench=broken,
+        )
+    assert result.value == "answer"
+
+
+def test_a_zero_second_bench_is_not_for_ever():
+    bench = MemoryBench(Clock())
+    bench.bench("a", "timeout", 0)
+    assert bench.usable("a")
+
+
+def test_a_home_relative_path_is_expanded(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    JsonFileBench("~/models.json").bench("a", "429", 60)
+    assert (tmp_path / "models.json").exists()
+
+
+def test_concurrent_benches_are_all_kept(tmp_path):
+    """Each request builds its own bench over the same file."""
+    import threading
+
+    names = [f"m{i}" for i in range(40)]
+    threads = [
+        threading.Thread(
+            target=lambda n=n: JsonFileBench(tmp_path / "b.json").bench(n, "429", 60)
+        )
+        for n in names
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(json.loads((tmp_path / "b.json").read_text())) == sorted(names)
+    assert [p.name for p in tmp_path.iterdir()] == ["b.json"]
+
+
+# --- discovery edges ------------------------------------------------------
+
+
+def test_a_missing_price_is_not_free():
+    discover.clear_cache()
+    entries = [
+        {"id": "null", "pricing": {"prompt": None, "completion": None}},
+        {"id": "empty", "pricing": {"prompt": "", "completion": ""}},
+        {"id": "zero", "pricing": {"prompt": "0", "completion": 0}},
+        "not a model",
+    ]
+    assert free_models("https://p.test", fetch=lambda u, t: {"data": entries}) == ["zero"]
+
+
+def test_the_cache_keeps_text_only_apart():
+    discover.clear_cache()
+    fetch = lambda url, timeout: CATALOGUE  # noqa: E731
+    assert "free/music" not in free_models("https://e.test", fetch=fetch)
+    assert "free/music" in free_models("https://e.test", fetch=fetch, text_only=False)
+
+
+def test_a_caller_cannot_edit_the_cache():
+    discover.clear_cache()
+    free_models("https://e.test", fetch=lambda u, t: CATALOGUE).clear()
+    assert free_models("https://e.test", fetch=lambda u, t: CATALOGUE)
+
+
+def test_a_dead_endpoint_is_not_asked_again_at_once():
+    discover.clear_cache()
+    clock, calls = Clock(), []
+
+    def null(url, timeout):
+        calls.append(url)
+        return {"data": None}
+
+    assert free_models("https://d.test", fetch=null, clock=clock) == []
+    assert free_models("https://d.test", fetch=null, clock=clock) == []
+    assert len(calls) == 1
+    clock.advance(discover.FAILURE_CACHE_SECONDS + 1)
+    free_models("https://d.test", fetch=null, clock=clock)
+    assert len(calls) == 2

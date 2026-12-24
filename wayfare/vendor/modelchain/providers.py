@@ -75,6 +75,9 @@ class Providers:
         providers existed has one endpoint and bare model ids, and keeps
         working. Its endpoint becomes the default provider, named after a
         built-in if it matches one.
+
+        ``key_file`` belongs to the default provider only. Handing it to the
+        others would send one provider's key to another.
         """
         merged: dict[str, dict[str, Any]] = {
             name: dict(conf) for name, conf in DEFAULTS.items()
@@ -90,12 +93,10 @@ class Providers:
                 merged["default"] = {"api_base": base_url}
                 default = "default"
 
-        if key_file:
-            for conf in merged.values():
-                conf.setdefault("key_file", key_file)
-
         self._providers = merged
         self.default = default if default in merged else next(iter(merged), "")
+        if key_file and self.default:
+            merged[self.default].setdefault("key_file", key_file)
 
     # -- naming ----------------------------------------------------------
 

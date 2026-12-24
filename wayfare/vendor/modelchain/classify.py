@@ -20,9 +20,24 @@ from __future__ import annotations
 
 import re
 
-_TEMPORARY_FAILURE_RE = re.compile(
-    r"timed? ?out|overload|temporar|bad gateway|\b50[234]\b|too many requests|"
-    r"rate.?limit|connection (reset|refused|error)|proxy",
+# The request never reached the model, so whatever else the text says ("host not
+# found") it says nothing about whether the model exists.
+_CONNECTION_FAILURE_RE = re.compile(
+    r"timed? ?out|bad gateway|connection (reset|refused|aborted|error)|"
+    r"name resolution|name or service not known|getaddrinfo",
+    re.I,
+)
+
+# A 400 is usually about the request. These are the ones that are about the
+# model: it is unknown, withdrawn, or refused to this client for good.
+_MODEL_REFUSED_RE = re.compile(
+    r"model[_ ]not[_ ]found|no such model|unknown model|not a valid model|"
+    r"can only be used (?:in|with|by|from)\b|"
+    r"\bmodel\b\W{0,3}[\w./:-]*\W{0,3}"
+    r"(?:does not exist|(?:is |was |has been )?(?:not found|"
+    r"not (?:supported|available)(?! (?:for|with|when)\b)|"
+    r"unsupported(?! (?:for|with|when)\b)|"
+    r"deprecated|decommissioned|withdrawn|retired|removed|no longer))",
     re.I,
 )
 
@@ -54,15 +69,23 @@ RETRY_HINT_MARGIN_SECONDS = 600
 
 #: Status codes are unambiguous where a message is not. Prefer them.
 STATUS_KIND = {
+    400: "temporary",  # the request, unless the text blames the model
     401: "gone",       # the key, not the model
     404: "gone",       # withdrawn
     402: "capped",     # needs credit
     403: "capped",     # policy or access, per model; may clear
     408: "temporary",
     409: "temporary",
+    413: "temporary",  # too long for this model
+    415: "temporary",
+    422: "temporary",
     425: "temporary",
     429: "temporary",  # cap wording can still promote this to "capped"
 }
+
+#: Refusals of one request. The next one may be fine, so the model is only
+#: "gone" when the text says so.
+_REQUEST_STATUSES = frozenset({400, 413, 415, 422})
 
 # Word-bounded on purpose. Unbounded "404" matched a request id, a token
 # count, or a URL, and the consequence of a false "gone" is the worst one
@@ -87,6 +110,10 @@ def classify_failure(error, status: int | None = None) -> str:
     request id with 404 in it should not bench a working model indefinitely.
     Cap wording can still promote a 429 to ``capped``, since providers return
     429 both for "slow down" and for "your free window is spent".
+
+    400, 413, 415 and 422 describe the request (a bad image, too much text),
+    so they are ``temporary`` unless the text says the model itself is unknown,
+    unsupported or withdrawn.
     """
     text = str(error or "")
 
@@ -96,8 +123,12 @@ def classify_failure(error, status: int | None = None) -> str:
             kind = "temporary" if status >= 500 else "gone" if status >= 400 else "temporary"
         if kind == "temporary" and _CAP_WALL_RE.search(text):
             return "capped"
+        if status in _REQUEST_STATUSES and _MODEL_REFUSED_RE.search(text):
+            return "gone"
         return kind
 
+    if _CONNECTION_FAILURE_RE.search(text):
+        return "temporary"
     if _REVIEW_FAILURE_RE.search(text):
         return "gone"
     if _CAP_WALL_RE.search(text):

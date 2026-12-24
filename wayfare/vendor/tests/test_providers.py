@@ -97,9 +97,12 @@ def test_an_endpoint_nobody_has_heard_of_still_becomes_the_default():
     assert providers.base_url("qwen") == "http://192.168.1.5:8082/v1"
 
 
-def test_one_key_file_covers_every_provider_that_has_none():
+def test_the_shared_key_file_belongs_to_the_default_provider_only():
+    """It used to go to every provider, which sent one's key to another."""
     providers = Providers(base_url="https://openrouter.ai/api/v1", key_file="/k")
     assert providers.key_file("google/gemma:free") == "/k"
+    assert providers.key_file("zen:big-pickle") == ""
+    assert providers.key_file("nous:hy3:free") == ""
 
 
 # --- building the chain -------------------------------------------------

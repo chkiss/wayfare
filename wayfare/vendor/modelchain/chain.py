@@ -12,6 +12,7 @@ should wait on the housekeeping for a model that already failed.
 
 from __future__ import annotations
 
+import warnings
 from dataclasses import dataclass, field
 from typing import Any, Callable, Iterable, Sequence
 
@@ -131,4 +132,7 @@ def _triage(
         seconds = bench_seconds_for(item.error, kind)
         bench.bench(item.model, item.error, seconds)
         if on_bench is not None:
-            on_bench(item.model, kind, item.error, seconds)
+            try:
+                on_bench(item.model, kind, item.error, seconds)
+            except Exception as exc:  # noqa: BLE001 - never lose an answer to bookkeeping
+                warnings.warn(f"on_bench failed for {item.model}: {exc}", stacklevel=2)

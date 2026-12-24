@@ -43,12 +43,13 @@ else:
 
 | Kind | Examples | Bench for |
 | --- | --- | --- |
-| `temporary` | timeout, 429, 502/503, connection reset | 2 minutes |
+| `temporary` | timeout, 429, 502/503, connection reset, a refused request (400, 413, 415, 422) | 2 minutes |
 | `capped` | free usage exceeded, quota, needs credits | the provider's own retry hint, else a day |
 | `gone` | 404, deprecated, 401, invalid key | until a human clears it |
 
 An unrecognised error is `temporary` on purpose. Disabling a channel on
-evidence we do not understand is worse than retrying it.
+evidence we do not understand is worse than retrying it. A 400 is `gone` only
+when its text says the model itself is unknown, unsupported or withdrawn.
 
 A `gone` bench never expires by itself — "disabled until someone looks" must
 not quietly un-disable itself. `bench.restore(model)` puts it back.
@@ -92,7 +93,8 @@ its single `base_url` and keeps working, with bare ids and no prefixes.
 
 This module names endpoints, it does not call them — `key_file` gives the path
 to a provider's key and the caller reads it. A library that reads secrets is a
-library that has to be trusted with them.
+library that has to be trusted with them. A `key_file` passed to `Providers`
+itself is the default provider's; every other provider names its own.
 
 ## Storage
 
