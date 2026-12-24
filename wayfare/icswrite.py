@@ -100,15 +100,23 @@ def event_to_ics_lines(body: dict, uid: str) -> list[str]:
     return lines
 
 
-def record_to_ics(record, conventions: dict[str, Any] | None = None, uid_seed: str = "") -> str:
+def record_to_ics(
+    record,
+    conventions: dict[str, Any] | None = None,
+    uid_seed: str = "",
+    title: str | None = None,
+) -> str:
     """One record as a complete, pasteable VCALENDAR.
 
     Returns an empty string for a record with no usable time, which is the same
-    thing that stops it reaching a calendar.
+    thing that stops it reaching a calendar. ``title`` replaces the rendered
+    title of a single event, for one the user typed.
     """
     bodies = to_google_events(record, conventions)
     if not bodies:
         return ""
+    if title and len(bodies) == 1:
+        bodies[0]["summary"] = title
 
     lines = [
         "BEGIN:VCALENDAR",

@@ -25,6 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from .config import get_config
+from .files import write_private
 
 #: Abandoned staging directories are swept after this long. Long enough to
 #: assemble a trip over a coffee, short enough not to accumulate.
@@ -69,14 +70,14 @@ def add(session: str, name: str, payload: bytes) -> StagedFile:
     """Stage one uploaded file and return its handle."""
     sweep()
     directory = _session_dir(session)
-    directory.mkdir(parents=True, exist_ok=True)
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
 
     file_id = secrets.token_urlsafe(12)
     display = safe_name(name)
     path = directory / file_id
-    path.write_bytes(payload)
-    (directory / f"{file_id}.json").write_text(
-        json.dumps({"name": display, "size": len(payload)}), encoding="utf-8"
+    write_private(path, payload)
+    write_private(
+        directory / f"{file_id}.json", json.dumps({"name": display, "size": len(payload)})
     )
     return StagedFile(file_id=file_id, name=display, size=len(payload), path=path)
 
@@ -128,7 +129,11 @@ def list_ids(session: str) -> list[str]:
     except ValueError:
         return []
     try:
-        return sorted(p.name for p in directory.iterdir() if p.suffix != ".json")
+        return sorted(
+            p.name
+            for p in directory.iterdir()
+            if p.suffix != ".json" and not p.name.startswith(".")  # still being written
+        )
     except OSError:
         return []
 

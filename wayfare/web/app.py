@@ -794,7 +794,7 @@ def api_amend(
 
 @app.post("/api/v1/undo")
 def api_undo(count: int = 1, scope: Scope = Depends(require_owner)):
-    return JSONResponse({"undone": CalendarClient().undo_last(count)})
+    return JSONResponse({"undone": store.undo(count)})
 
 
 # --- shared --------------------------------------------------------------

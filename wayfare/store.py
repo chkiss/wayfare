@@ -11,16 +11,26 @@ from __future__ import annotations
 import json
 import re
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from .calendar_api import CalendarClient
+from .calendar_api import CalendarClient, CalendarError, NotAuthorised, is_gone
 from .config import get_config
+from .files import locked, write_private
 from .icswrite import record_to_ics
-from .render import event_summary, load_conventions, to_google_events
-from .schema import Itinerary, Record, RecordAdapter
+from .render import (
+    end_local,
+    event_description,
+    event_summary,
+    load_conventions,
+    start_local,
+    to_google_events,
+)
+from .schema import Itinerary, LocalTime, Record, RecordAdapter
 
 
 @dataclass
@@ -33,7 +43,9 @@ class RecordOutcome:
     status: str
     reason: str
     event_ids: list[str] = field(default_factory=list)
-    issues: list[dict] = field(default_factory=list)
+    #: Which of those are on the real calendar. The rest are in pending.
+    on_calendar: list[str] = field(default_factory=list)
+    issues:list[dict] = field(default_factory=list)
     #: The whole event as iCalendar text. Every value the tool concluded, in
     #: the one place a reviewer can read it end to end and paste elsewhere —
     #: the summary line alone hides the times, zones, location and reminders.
@@ -53,6 +65,7 @@ class RecordOutcome:
             "status": self.status,
             "reason": self.reason,
             "event_ids": self.event_ids,
+            "on_calendar": self.on_calendar,
             "issues": self.issues,
             "ics": self.ics,
             "disputes": self.disputes,
@@ -70,12 +83,18 @@ class Submission:
     #: What the extractors were given, per document. The uploaded file itself
     #: is never kept; this is what makes a wrong field diagnosable.
     source_text: dict[str, str] = field(default_factory=dict)
+    #: "owner" or "agent". An agent may only read back its own.
+    submitted_by: str = "owner"
+    #: Digest of everything that was sent, so the same batch sent twice is known.
+    input_sha256: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "submission_id": self.submission_id,
             "created": self.created,
             "source_file": self.source_file,
+            "submitted_by": self.submitted_by,
+            "input_sha256": self.input_sha256,
             "itinerary_issues": self.itinerary_issues,
             "source_text": self.source_text,
             "records": [o.to_dict() for o in self.outcomes],
@@ -133,8 +152,14 @@ def commit(
     client: CalendarClient | None = None,
     allow_promote: bool = True,
     dry_run: bool = False,
+    submitted_by: str = "owner",
+    input_sha256: str = "",
 ) -> Submission:
-    """Write an itinerary to the calendar under the promotion policy."""
+    """Write an itinerary to the calendar under the promotion policy.
+
+    Raises NotAuthorised before anything is written when Google cannot be used
+    at all: that is a fact about the setup, not a verdict on the documents.
+    """
     cfg = get_config()
     cfg.ensure_dirs()
     conventions = load_conventions()
@@ -145,20 +170,27 @@ def commit(
         source_file=source_file,
         itinerary_issues=[i.model_dump(mode="json") for i in itinerary.issues],
         source_text=dict(itinerary.source_text),
+        submitted_by=submitted_by,
+        input_sha256=input_sha256,
     )
 
     client = client or (None if dry_run else CalendarClient())
+    decisions = [decide(record, allow_promote) for record in itinerary.records]
+
+    if client is not None and not dry_run and any(s != "rejected" for s, _ in decisions):
+        try:
+            client.pending_calendar_id()
+        except NotAuthorised:
+            raise
+        except Exception:  # noqa: BLE001 - reported on each record below
+            pass
 
     # A record whose own zone could not be resolved is written in the
     # calendar's zone rather than the server's, which is a fact about where the
     # box is hosted and nothing to do with the person reading the event.
-    if client is not None and not conventions.get("default_timezone"):
-        zone = getattr(client, "calendar_timezone", lambda: None)()
-        if zone:
-            conventions["default_timezone"] = zone
+    _use_calendar_zone(conventions, client)
 
-    for position, record in enumerate(itinerary.records):
-        status, reason = decide(record, allow_promote)
+    for position, (record, (status, reason)) in enumerate(zip(itinerary.records, decisions)):
         outcome = RecordOutcome(
             summary=event_summary(record, conventions),
             confidence=record.confidence(),
@@ -176,44 +208,123 @@ def commit(
         )
 
         if status != "rejected" and not dry_run and client is not None:
-            try:
-                pending_id = client.pending_calendar_id()
-                for body in to_google_events(record, conventions):
-                    event = client.create(
-                        body, pending_id, colour_id=conventions.get("pending_color_id")
-                    )
-                    event_id = event["id"]
-                    if status == "promoted":
-                        client.move(event_id, pending_id, client.target_calendar_id())
-                    outcome.event_ids.append(event_id)
-            except Exception as exc:  # noqa: BLE001 - one record's write, not the batch's
-                # A submission is a whole trip. One record Google will not
-                # accept must not discard the legs either side of it, and the
-                # user has to be told which one failed and why.
-                outcome.status = "rejected"
-                outcome.reason = f"Google rejected this event: {_terse(exc)}"
-                outcome.issues.append(
-                    {
-                        "level": "error",
-                        "code": "calendar.write_failed",
-                        "message": outcome.reason,
-                        "source": "store",
-                    }
-                )
+            # A submission is a whole trip. One record Google will not accept
+            # must not discard the legs either side of it, and the user has to
+            # be told which one failed and why.
+            written = _write_events(record, client, conventions, status == "promoted")
+            outcome.event_ids = written["event_ids"]
+            outcome.on_calendar = written["on_calendar"]
+            if written["issue"]:
+                outcome.status = written["status"]
+                outcome.reason = written["issue"]["message"]
+                outcome.issues.append(written["issue"])
 
         submission.outcomes.append(outcome)
 
     if not dry_run:
-        _save(submission)
+        _save(submission.to_dict())
     return submission
 
 
-def _save(submission: Submission) -> Path:
+def _use_calendar_zone(conventions: dict, client) -> None:
+    if client is not None and not conventions.get("default_timezone"):
+        zone = getattr(client, "calendar_timezone", lambda: None)()
+        if zone:
+            conventions["default_timezone"] = zone
+
+
+def _write_events(record: Record, client, conventions: dict, promote: bool) -> dict:
+    """Write one record's events, and account for every one that got written.
+
+    Whatever fails, the ids of events that exist are in the result: an event
+    nobody has the id of can be neither reviewed nor removed from here.
+    """
+    result = {"event_ids": [], "on_calendar": [], "status": "pending", "issue": None}
+
+    def failed(level: str, code: str, message: str) -> dict:
+        result["issue"] = {"level": level, "code": code, "message": message, "source": "store"}
+        return result
+
+    try:
+        pending_id = client.pending_calendar_id()
+        for body in to_google_events(record, conventions):
+            event = client.create(body, pending_id, colour_id=conventions.get("pending_color_id"))
+            result["event_ids"].append(event["id"])
+    except Exception as exc:  # noqa: BLE001 - one record's write, not the batch's
+        # Half a stay is no use. Take back what was written, where that works.
+        for event_id in list(result["event_ids"]):
+            try:
+                client.delete(event_id, pending_id)
+            except Exception as problem:  # noqa: BLE001 - the id is kept
+                if not is_gone(problem):
+                    continue
+            result["event_ids"].remove(event_id)
+        result["status"] = "rejected"
+        return failed(
+            "error", "calendar.write_failed", f"Google rejected this event: {_terse(exc)}"
+        )
+
+    if promote:
+        try:
+            target_id = client.target_calendar_id()
+            for event_id in result["event_ids"]:
+                client.move(event_id, pending_id, target_id)
+                result["on_calendar"].append(event_id)
+        except Exception as exc:  # noqa: BLE001 - it is still in pending, and says so
+            return failed(
+                "warn",
+                "calendar.move_failed",
+                "This passed every check but could not be moved to your calendar "
+                f"({_terse(exc)}). It is waiting in pending.",
+            )
+    return result
+
+
+def _save(data: dict) -> Path:
     cfg = get_config()
     cfg.ensure_dirs()
-    path = cfg.records_dir / f"{submission.submission_id}.json"
-    path.write_text(json.dumps(submission.to_dict(), indent=2), encoding="utf-8")
+    path = cfg.records_dir / f"{data['submission_id']}.json"
+    write_private(path, json.dumps(data, indent=2))
     return path
+
+
+@contextmanager
+def _editing(submission_id: str, index: int):
+    """One stored record, held against every other change until this is done."""
+    if load(submission_id) is None:
+        raise KeyError(f"No such submission: {submission_id}")
+    with locked(f"submission-{submission_id}"):
+        data = load(submission_id)
+        try:
+            record = data["records"][index]
+        except (IndexError, KeyError, TypeError) as exc:
+            raise KeyError(f"No record {index} in submission {submission_id}") from exc
+        yield data, record
+
+
+@contextmanager
+def _asking_google():
+    """Turn whatever Google objected to into one sentence for the page."""
+    try:
+        yield
+    except CalendarError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - reported, with the record left as it was
+        raise CalendarError(f"Google Calendar could not do that: {_terse(exc)}") from exc
+
+
+def _on_calendar(record: dict) -> list[str]:
+    """Which of a record's events are on the real calendar."""
+    if "on_calendar" in record:
+        return list(record["on_calendar"])
+    # Saved before this was tracked: all of them or none.
+    return list(record.get("event_ids", [])) if record["status"] == "promoted" else []
+
+
+def _calendar_of(event_id: str, record: dict, client) -> str:
+    if event_id in _on_calendar(record):
+        return client.target_calendar_id()
+    return client.pending_calendar_id()
 
 
 def load(submission_id: str) -> dict | None:
@@ -231,14 +342,57 @@ def note_duration(submission_id: str, seconds: float) -> None:
     measured on this machine with these models, rather than working from a
     number somebody guessed.
     """
-    cfg = get_config()
-    data = load(submission_id)
-    if data is None:
+    if load(submission_id) is None:
         return
-    data["duration_seconds"] = round(seconds, 1)
-    (cfg.records_dir / f"{submission_id}.json").write_text(
-        json.dumps(data, indent=2), encoding="utf-8"
-    )
+    with locked(f"submission-{submission_id}"):
+        data = load(submission_id)
+        data["duration_seconds"] = round(seconds, 1)
+        _save(data)
+
+
+#: How long a batch counts as already sent. Covers a client that gave up
+#: waiting and tried again, not somebody returning to a trip next week.
+RESUBMIT_WINDOW = timedelta(hours=24)
+
+
+def find_identical(input_sha256: str, submitted_by: str) -> dict | None:
+    """The submission this exact batch already produced, if it still stands.
+
+    Not one with a discarded record: throwing it away and sending it again
+    means it is wanted again. Nor one that found nothing, or that Google
+    refused part of: there, sending it again is the way to get it written.
+    """
+    cfg = get_config()
+    if not input_sha256 or not cfg.records_dir.exists():
+        return None
+    now = datetime.now(timezone.utc)
+    paths = sorted(cfg.records_dir.glob("*.json"), key=lambda p: p.stat().st_mtime, reverse=True)
+    for path in paths:
+        # Written no earlier than it was created, so the rest are older still.
+        if now.timestamp() - path.stat().st_mtime > RESUBMIT_WINDOW.total_seconds():
+            break
+        data = load(path.stem)
+        if not data or data.get("input_sha256") != input_sha256:
+            continue
+        if data.get("submitted_by") != submitted_by:
+            continue
+        if now - datetime.fromisoformat(data["created"]) > RESUBMIT_WINDOW:
+            continue
+        records = data.get("records", [])
+        refused = any(
+            i.get("code") == "calendar.write_failed" for r in records for i in r["issues"]
+        )
+        if records and not refused and all(r["status"] != "discarded" for r in records):
+            return data
+    return None
+
+
+def add_issues(submission_id: str, found: dict[int, list[dict]]) -> None:
+    """Add findings to records already saved, by their position."""
+    for index, issues in found.items():
+        with _editing(submission_id, index) as (data, record):
+            record["issues"].extend(issues)
+            _save(data)
 
 
 #: Used until enough submissions have been timed to say anything. Deliberately
@@ -337,33 +491,138 @@ def recent(limit: int = 25, include_discarded: bool = False) -> list[dict]:
 
 def promote(submission_id: str, index: int, client: CalendarClient | None = None) -> dict:
     """Move a held record's events onto the real calendar after human review."""
-    cfg = get_config()
-    data = load(submission_id)
-    if data is None:
-        raise KeyError(f"No such submission: {submission_id}")
-    try:
-        record = data["records"][index]
-    except (IndexError, KeyError) as exc:
-        raise KeyError(f"No record {index} in submission {submission_id}") from exc
+    with _editing(submission_id, index) as (data, record):
+        if record["status"] == "promoted":
+            return record
+        if record["status"] != "pending" or not record.get("event_ids"):
+            raise AmendError("Only a record waiting in pending can be added to the calendar.")
 
-    if record["status"] == "promoted":
+        client = client or CalendarClient()
+        moved = _on_calendar(record)
+        try:
+            with _asking_google():
+                for event_id in record["event_ids"]:
+                    if event_id not in moved:
+                        client.move(
+                            event_id, client.pending_calendar_id(), client.target_calendar_id()
+                        )
+                        moved.append(event_id)
+        finally:
+            # Saved even when a later one fails, so trying again carries on
+            # from there instead of moving the first event twice.
+            record["on_calendar"] = moved
+            _save(data)
+
+        record["status"] = "promoted"
+        record["reason"] = "Promoted manually after review."
+        _save(data)
         return record
 
-    client = client or CalendarClient()
-    pending_id = client.pending_calendar_id()
-    for event_id in record.get("event_ids", []):
-        client.move(event_id, pending_id, client.target_calendar_id())
 
-    record["status"] = "promoted"
-    record["reason"] = "Promoted manually after review."
-    (cfg.records_dir / f"{submission_id}.json").write_text(
-        json.dumps(data, indent=2), encoding="utf-8"
-    )
-    return record
+def retry(submission_id: str, index: int, client: CalendarClient | None = None) -> dict:
+    """Write a record again after Google refused it. It waits in pending."""
+    with _editing(submission_id, index) as (data, stored):
+        refused = [i for i in stored["issues"] if i.get("code") == "calendar.write_failed"]
+        if stored["status"] != "rejected" or not refused or not stored.get("record"):
+            raise AmendError("Only a record Google refused can be tried again.")
+
+        client = client or CalendarClient()
+        with _asking_google():
+            client.pending_calendar_id()
+        _delete_events(data, stored, client)
+
+        conventions = load_conventions()
+        _use_calendar_zone(conventions, client)
+        record = RecordAdapter.validate_python(stored["record"])
+        written = _write_events(record, client, conventions, promote=False)
+
+        stored["event_ids"] = written["event_ids"]
+        stored["issues"] = [i for i in stored["issues"] if i not in refused]
+        stored["status"] = written["status"]
+        stored["reason"] = "Written on a second try; held for review."
+        if written["issue"]:
+            stored["reason"] = written["issue"]["message"]
+            stored["issues"].append(written["issue"])
+        _save(data)
+        return stored
+
+
+def undo(count: int = 1, client: CalendarClient | None = None) -> list[str]:
+    """Reverse the most recent writes, and make the stored records say so."""
+    client = client or CalendarClient()
+    messages = []
+    with locked("undo"):
+        for entry, error in client.undo_entries(count):
+            title = entry.get("summary") or entry.get("event_id")
+            if error:
+                messages.append(f"could not undo '{title}': {error}")
+                continue
+            deleted = entry["action"] == "create"
+            _after_undo(entry["event_id"], deleted)
+            messages.append(
+                f"deleted '{title}'" if deleted else f"moved '{title}' back to pending"
+            )
+    return messages
+
+
+def _after_undo(event_id: str, deleted: bool) -> None:
+    for path in get_config().records_dir.glob("*.json"):
+        data = load(path.stem) or {}
+        for index, record in enumerate(data.get("records", [])):
+            if event_id not in record.get("event_ids", []):
+                continue
+            with _editing(path.stem, index) as (current, stored):
+                stored["on_calendar"] = [e for e in _on_calendar(stored) if e != event_id]
+                if deleted:
+                    stored["event_ids"] = [e for e in stored["event_ids"] if e != event_id]
+                if stored["event_ids"]:
+                    stored["status"] = "pending"
+                    stored["reason"] = "Moved back to pending by undo."
+                else:
+                    stored["status"] = "discarded"
+                    stored["reason"] = "Removed by undo."
+                _save(current)
+            return
 
 
 class AmendError(RuntimeError):
     """Raised when a record cannot be corrected in place."""
+
+
+def _instant(payload: dict | None) -> datetime | None:
+    """A Google event time as a moment, whatever zone it is written in.
+
+    Google answers in the calendar's zone, not the one the event was given, so
+    two of these can only be compared as instants.
+    """
+    stamp = (payload or {}).get("dateTime")
+    if not stamp:
+        return None
+    try:
+        when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=ZoneInfo(payload["timeZone"]))
+    except (KeyError, ValueError, OSError):  # an unknown zone name is a KeyError
+        return None
+    return when
+
+
+def _retime(record: Record, changes: dict, end_followed: bool) -> None:
+    """Put corrected times on the stored record, so it re-renders with them."""
+    for payload, held, names in (
+        (changes.get("start"), start_local(record), ("departure", "check_in", "start")),
+        (changes.get("end"), end_local(record), ("arrival", "check_out", "end")),
+    ):
+        if payload is None:
+            continue
+        local = datetime.fromisoformat(payload["dateTime"])
+        if held is not None:
+            held.local = local
+            if end_followed and names[0] == "arrival":
+                held.timezone = payload.get("timeZone") or held.timezone
+        elif not end_followed:
+            name = next(n for n in names if n in type(record).model_fields)
+            setattr(record, name, LocalTime(local=local, timezone=payload.get("timeZone")))
 
 
 def amend(
@@ -385,15 +644,11 @@ def amend(
     already on the event is kept, because that zone came from the airport
     database and is more likely right than anything retyped by hand.
     """
-    cfg = get_config()
-    data = load(submission_id)
-    if data is None:
-        raise KeyError(f"No such submission: {submission_id}")
-    try:
-        record = data["records"][index]
-    except (IndexError, KeyError) as exc:
-        raise KeyError(f"No record {index} in submission {submission_id}") from exc
+    with _editing(submission_id, index) as (data, record):
+        return _amend(data, record, index, summary, start, end, client)
 
+
+def _amend(data, record, index, summary, start, end, client) -> dict:
     event_ids = record.get("event_ids", [])
     if not event_ids:
         raise AmendError("This record has no calendar event to correct.")
@@ -404,13 +659,9 @@ def amend(
         )
 
     client = client or CalendarClient()
-    calendar_id = (
-        client.target_calendar_id()
-        if record["status"] == "promoted"
-        else client.pending_calendar_id()
-    )
-
-    existing = client.get_event(event_ids[0], calendar_id)
+    with _asking_google():
+        calendar_id = _calendar_of(event_ids[0], record, client)
+        existing = client.get_event(event_ids[0], calendar_id)
     changes: dict = {}
     changed: list[str] = []
 
@@ -435,27 +686,45 @@ def amend(
     if not changes:
         return record
 
+    end_followed = False
     if "start" in changes and "end" not in changes:
         # Google rejects a start that lands after the existing end.
-        end_stamp = (existing.get("end") or {}).get("dateTime")
-        if end_stamp and end_stamp[:19] < changes["start"]["dateTime"]:
+        new_start, old_end = _instant(changes["start"]), _instant(existing.get("end"))
+        if new_start and old_end and old_end < new_start:
             changes["end"] = dict(changes["start"])
             changed.append("end")
+            end_followed = True
 
-    updated = client.patch(event_ids[0], calendar_id, changes)
+    # The warnings that asked for exactly this edit no longer apply.
+    spent = {"flight.no_departure_time", "leg.no_departure_time", "leg.no_arrival"}
+    corrected = None
+    if record.get("record"):
+        corrected = RecordAdapter.validate_python(record["record"])
+        corrected.issues = [i for i in corrected.issues if i.code not in spent]
+        _retime(corrected, changes, end_followed)
+        conventions = load_conventions()
+        _use_calendar_zone(conventions, client)
+        changes["description"] = event_description(corrected, conventions)
+
+    with _asking_google():
+        updated = client.patch(event_ids[0], calendar_id, changes)
 
     record["summary"] = updated.get("summary", record["summary"])
+    if "title" in changed:
+        record["title"] = record["summary"]
+    if corrected is not None:
+        record["record"] = corrected.model_dump(mode="json")
+        record["ics"] = record_to_ics(
+            corrected,
+            conventions,
+            uid_seed=f"{data['submission_id']}-{index}",
+            title=record.get("title"),
+        )
+        record["times_kept"] = True
     record["reason"] = "Corrected by hand (" + ", ".join(changed) + ")."
-    record["issues"] = [
-        issue
-        for issue in record.get("issues", [])
-        # The warnings that asked for exactly this edit no longer apply.
-        if issue.get("code") not in {"flight.no_departure_time", "leg.no_arrival"}
-    ]
+    record["issues"] = [i for i in record.get("issues", []) if i.get("code") not in spent]
     record["edited"] = True
-    (cfg.records_dir / f"{submission_id}.json").write_text(
-        json.dumps(data, indent=2), encoding="utf-8"
-    )
+    _save(data)
     return record
 
 
@@ -477,15 +746,42 @@ def resolve_dispute(
     a tie-break between two readings of a document, not a free text field, and
     a value neither reading produced would have no evidence behind it at all.
     """
-    cfg = get_config()
-    data = load(submission_id)
-    if data is None:
-        raise KeyError(f"No such submission: {submission_id}")
-    try:
-        stored = data["records"][index]
-    except (IndexError, KeyError) as exc:
-        raise KeyError(f"No record {index} in submission {submission_id}") from exc
+    with _editing(submission_id, index) as (data, stored):
+        return _resolve_dispute(data, stored, index, field_name, value, client)
 
+
+def _forget_airport(record: Record, place_name: str, disputes: list[dict]) -> None:
+    """Drop what was known about the airport the old code named."""
+    place = getattr(record, place_name)
+    chosen = {d["field"] for d in disputes if d.get("chosen")}
+    for name in ("name", "city", "address", "latitude", "longitude", "timezone"):
+        if f"{place_name}.{name}" not in chosen:
+            setattr(place, name, None)
+    when = getattr(record, {"origin": "departure", "destination": "arrival"}[place_name], None)
+    if when is not None:
+        when.timezone = None
+
+
+#: The checks that depend on which airport it is, and need no network.
+_AIRPORT_CHECKS = {"resolve", "repair", "geo"}
+
+
+def _recheck_airport(record: Record, stored: dict) -> None:
+    from .validate import geo, repair, resolve
+
+    record.issues = [i for i in record.issues if i.source not in _AIRPORT_CHECKS]
+    before = len(record.issues)
+    trip = Itinerary(records=[record])
+    for check in (resolve, repair, geo):
+        check.run(trip)
+    record.issues = trip.records[0].issues
+    stored["issues"] = [
+        i for i in stored.get("issues", []) if i.get("source") not in _AIRPORT_CHECKS
+    ] + [i.model_dump(mode="json") for i in record.issues[before:]]
+    stored["confidence"] = record.confidence()
+
+
+def _resolve_dispute(data, stored, index, field_name, value, client) -> dict:
     dispute = next(
         (d for d in stored.get("disputes", []) if d.get("field") == field_name), None
     )
@@ -503,14 +799,26 @@ def resolve_dispute(
         holder = getattr(holder, step, None)
         if holder is None:
             raise AmendError(f"{field_name} is not part of this record any more.")
+    new_airport = attribute == "iata" and getattr(holder, attribute) != value
     setattr(holder, attribute, value)
+    if new_airport and path in (["origin"], ["destination"]):
+        _forget_airport(record, path[0], stored.get("disputes", []))
+        _recheck_airport(record, stored)
 
     # Re-rendered rather than patched: the title, the location and the
     # description are all derived from this field, and editing the finished
-    # strings would leave them disagreeing with each other.
+    # strings would leave them disagreeing with each other. A title the user
+    # typed is theirs, and stays.
+    event_ids = stored.get("event_ids", [])
+    if event_ids:
+        client = client or CalendarClient()
     conventions = load_conventions()
-    stored["summary"] = event_summary(record, conventions)
-    stored["ics"] = record_to_ics(record, conventions, uid_seed=f"{submission_id}-{index}")
+    _use_calendar_zone(conventions, client)
+    title = stored.get("title")
+    stored["summary"] = title or event_summary(record, conventions)
+    stored["ics"] = record_to_ics(
+        record, conventions, uid_seed=f"{data['submission_id']}-{index}", title=title
+    )
     stored["record"] = record.model_dump(mode="json")
     dispute["chosen"] = value
 
@@ -523,29 +831,24 @@ def resolve_dispute(
         ]
     stored["edited"] = True
 
-    event_ids = stored.get("event_ids", [])
     if event_ids:
-        client = client or CalendarClient()
-        calendar_id = (
-            client.target_calendar_id()
-            if stored["status"] == "promoted"
-            else client.pending_calendar_id()
-        )
-        bodies = to_google_events(record, conventions)
-        for event_id, body in zip(event_ids, bodies):
-            client.patch(
-                event_id,
-                calendar_id,
-                {
-                    key: body[key]
-                    for key in ("summary", "location", "description")
-                    if key in body
-                },
-            )
+        keys = ["location", "description"]
+        if not title:
+            keys.append("summary")
+        # Another airport is another zone, so the same clock time is another
+        # moment. Skipped for times corrected before the record kept them.
+        kept = stored.get("times_kept") or not str(stored.get("reason")).startswith("Corrected")
+        if new_airport and kept:
+            keys += ["start", "end"]
+        with _asking_google():
+            for event_id, body in zip(event_ids, to_google_events(record, conventions)):
+                client.patch(
+                    event_id,
+                    _calendar_of(event_id, stored, client),
+                    {key: body[key] for key in keys if key in body},
+                )
 
-    (cfg.records_dir / f"{submission_id}.json").write_text(
-        json.dumps(data, indent=2), encoding="utf-8"
-    )
+    _save(data)
     return stored
 
 
@@ -562,28 +865,29 @@ def _normalise_local(value: str) -> str | None:
 
 def discard(submission_id: str, index: int, client: CalendarClient | None = None) -> dict:
     """Delete a held record's events entirely."""
-    cfg = get_config()
-    data = load(submission_id)
-    if data is None:
-        raise KeyError(f"No such submission: {submission_id}")
-    record = data["records"][index]
+    with _editing(submission_id, index) as (data, record):
+        _delete_events(data, record, client)
+        record["status"] = "discarded"
+        record["reason"] = "Discarded after review."
+        _save(data)
+        return record
 
+
+def _delete_events(data: dict, record: dict, client: CalendarClient | None) -> None:
+    """Delete a record's events, keeping the id of any that could not be."""
+    if not record.get("event_ids"):
+        return
     client = client or CalendarClient()
-    calendar_id = (
-        client.target_calendar_id()
-        if record["status"] == "promoted"
-        else client.pending_calendar_id()
-    )
-    for event_id in record.get("event_ids", []):
+    for event_id in list(record["event_ids"]):
         try:
-            client.delete(event_id, calendar_id)
-        except Exception:  # noqa: BLE001 - already gone is fine
-            pass
-
-    record["status"] = "discarded"
-    record["reason"] = "Discarded after review."
-    record["event_ids"] = []
-    (cfg.records_dir / f"{submission_id}.json").write_text(
-        json.dumps(data, indent=2), encoding="utf-8"
-    )
-    return record
+            client.delete(event_id, _calendar_of(event_id, record, client))
+        except CalendarError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - already gone is fine, the rest is not
+            if not is_gone(exc):
+                raise CalendarError(
+                    f"The event is still on the calendar, because deleting it failed: {_terse(exc)}"
+                ) from exc
+        record["on_calendar"] = [e for e in _on_calendar(record) if e != event_id]
+        record["event_ids"].remove(event_id)
+        _save(data)

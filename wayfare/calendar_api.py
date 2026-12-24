@@ -20,8 +20,10 @@ import json
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from uuid import uuid4
 
 from .config import Config, get_config
+from .files import append_private, write_private
 
 #: The scope for each mode. See Config.scope_mode for the trade-off.
 SCOPES_BY_MODE = {
@@ -47,6 +49,12 @@ class NotAuthorised(CalendarError):
     """Raised when no usable stored credentials exist."""
 
 
+def is_gone(exc: Exception) -> bool:
+    """Did Google say the event no longer exists? Then deleting it is done."""
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    return str(status) in {"404", "410"}
+
+
 @dataclass
 class WriteResult:
     event_id: str
@@ -57,6 +65,7 @@ class WriteResult:
 
 
 def _load_credentials(cfg: Config):
+    from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
 
@@ -66,7 +75,14 @@ def _load_credentials(cfg: Config):
         )
     credentials = Credentials.from_authorized_user_file(str(cfg.oauth_token), scopes(cfg))
     if credentials.expired and credentials.refresh_token:
-        credentials.refresh(Request())
+        try:
+            credentials.refresh(Request())
+        except RefreshError as exc:
+            if exc.retryable:
+                raise  # Google is having a moment; reconnecting would not help.
+            raise NotAuthorised(
+                "Google no longer accepts the stored credentials. Reconnect on the setup page."
+            ) from exc
         _save_credentials(cfg, credentials)
     if not credentials.valid:
         raise NotAuthorised("Stored Google credentials are not valid. Run `wayfare auth`.")
@@ -75,8 +91,7 @@ def _load_credentials(cfg: Config):
 
 def _save_credentials(cfg: Config, credentials) -> None:
     cfg.secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    cfg.oauth_token.write_text(credentials.to_json(), encoding="utf-8")
-    cfg.oauth_token.chmod(0o600)
+    write_private(cfg.oauth_token, credentials.to_json())
 
 
 def authorise(cfg: Config | None = None) -> Path:
@@ -163,8 +178,7 @@ def save_client_secret(payload: bytes, cfg: Config | None = None) -> str:
         )
 
     cfg.secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    cfg.oauth_client_secret.write_bytes(payload)
-    cfg.oauth_client_secret.chmod(0o600)
+    write_private(cfg.oauth_client_secret, payload)
     return kind
 
 
@@ -408,7 +422,13 @@ class CalendarClient:
         )
         return event
 
-    def move(self, event_id: str, source_calendar: str, destination_calendar: str) -> dict:
+    def move(
+        self,
+        event_id: str,
+        source_calendar: str,
+        destination_calendar: str,
+        undoes: str | None = None,
+    ) -> dict:
         event = (
             self.service.events()
             .move(calendarId=source_calendar, eventId=event_id, destination=destination_calendar)
@@ -421,6 +441,7 @@ class CalendarClient:
                 "from": source_calendar,
                 "to": destination_calendar,
                 "summary": event.get("summary", ""),
+                **({"undoes": undoes} if undoes else {}),
             }
         )
         return event
@@ -453,43 +474,84 @@ class CalendarClient:
     # --- undo log --------------------------------------------------------
     def _log(self, entry: dict) -> None:
         self.cfg.ensure_dirs()
-        entry = dict(entry)
+        entry = {"id": uuid4().hex, **entry}
         entry["timestamp"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
-        with self.cfg.undo_log.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry) + "\n")
+        append_private(self.cfg.undo_log, json.dumps(entry))
 
     def undo_log(self) -> list[dict]:
+        """Every logged write. Lines from before ids were logged get their position."""
         if not self.cfg.undo_log.exists():
             return []
         entries = []
-        for line in self.cfg.undo_log.read_text(encoding="utf-8").splitlines():
+        lines = self.cfg.undo_log.read_text(encoding="utf-8").splitlines()
+        for number, line in enumerate(lines):
             try:
-                entries.append(json.loads(line))
+                entry = json.loads(line)
             except ValueError:
                 continue
+            entry.setdefault("id", f"line-{number}")
+            entries.append(entry)
         return entries
 
-    def undo_last(self, count: int = 1) -> list[str]:
-        """Reverse the most recent writes. Moves go back; creates are deleted."""
-        undone: list[str] = []
-        for entry in reversed(self.undo_log()):
-            if len(undone) >= count:
+    def undoable(self) -> list[dict]:
+        """The creates and moves still in effect, oldest first.
+
+        Replayed from the log. A write that undid an earlier one names it, and
+        takes it off the list without going on the list itself: otherwise the
+        next undo would reverse the undo and put the event back.
+        """
+        live: list[dict] = []
+        for entry in self.undo_log():
+            action, event_id = entry.get("action"), entry.get("event_id")
+            if entry.get("undoes"):
+                live = [e for e in live if e["id"] != entry["undoes"]]
+            elif action in {"create", "move"}:
+                live.append(entry)
+            elif action == "delete":
+                live = [e for e in live if e.get("event_id") != event_id]
+            elif action == "undone":
+                # The old form, which names only the event. The move that did
+                # the undoing is the line before it, and it cancels the move it
+                # reversed. With no such pair the undo had failed.
+                mine = [e for e in live if e.get("event_id") == event_id]
+                if (
+                    len(mine) >= 2
+                    and mine[-1]["action"] == mine[-2]["action"] == "move"
+                    and mine[-1].get("from") == mine[-2].get("to")
+                    and mine[-1].get("to") == mine[-2].get("from")
+                ):
+                    gone = {mine[-1]["id"], mine[-2]["id"]}
+                    live = [e for e in live if e["id"] not in gone]
+        return live
+
+    def undo_entries(self, count: int = 1) -> list[tuple[dict, str | None]]:
+        """Reverse the most recent writes: each entry, and why it failed if it did.
+
+        A failure is not logged as undone, so the next undo tries it again.
+        """
+        results: list[tuple[dict, str | None]] = []
+        for entry in reversed(self.undoable()):
+            if len(results) >= count:
                 break
-            if entry.get("action") == "undone":
-                continue
             try:
                 if entry["action"] == "create":
                     self.delete(entry["event_id"], entry["calendar_id"])
-                    undone.append(f"deleted '{entry.get('summary', '')}'")
-                elif entry["action"] == "move":
-                    self.move(entry["event_id"], entry["to"], entry["from"])
-                    undone.append(f"moved '{entry.get('summary', '')}' back to pending")
                 else:
-                    continue
+                    self.move(
+                        entry["event_id"], entry["to"], entry["from"], undoes=entry["id"]
+                    )
+            except NotAuthorised:
+                raise  # Nothing after this one could work either.
             except Exception as exc:  # noqa: BLE001 - report, do not abort the rest
-                undone.append(f"could not undo {entry.get('event_id')}: {exc}")
-            self._log({"action": "undone", "event_id": entry.get("event_id")})
-        return undone
+                if not is_gone(exc):
+                    results.append((entry, str(exc) or type(exc).__name__))
+                    continue
+                # Deleted by hand since. Nothing is left to reverse.
+                self._log(
+                    {"action": "undone", "event_id": entry["event_id"], "undoes": entry["id"]}
+                )
+            results.append((entry, None))
+        return results
 
 
 def _rfc3339(value: datetime) -> str:

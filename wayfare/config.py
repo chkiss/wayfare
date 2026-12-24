@@ -334,8 +334,12 @@ class Config:
         return os.environ.get("WAYFARE_OWNER_TOKEN") or _read_secret(self.secrets_dir / "owner_token")
 
     def ensure_dirs(self) -> None:
-        for path in (self.state_dir, self.uploads_dir, self.records_dir, self.data_dir):
-            path.mkdir(parents=True, exist_ok=True)
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        for path in (self.state_dir, self.uploads_dir, self.records_dir):
+            path.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # Itineraries are in here. Also closes a directory made before this.
+            if path.stat().st_mode & 0o077:
+                path.chmod(0o700)
         self.secrets_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
 

@@ -16,6 +16,7 @@ from pathlib import Path
 
 from . import batch, store
 from .airports import AIRPORTS_URL
+from .calendar_api import CalendarError
 from .config import generate_token, get_config
 from .pipeline import process_file, process_text
 from .schema import IssueLevel
@@ -73,8 +74,9 @@ def _read_input(args) -> tuple:
         path = Path(raw).expanduser()
         if not path.exists():
             raise SystemExit(f"No such file: {path}")
-        itineraries.append(process_file(path, path.name))
-        sources.append(path.name)
+        name = batch.unique_name(path.name, sources)
+        itineraries.append(process_file(path, name))
+        sources.append(name)
 
     if args.text:
         itineraries.append(process_text(args.text, "pasted text"))
@@ -115,9 +117,7 @@ def cmd_promote(args) -> int:
 
 
 def cmd_undo(args) -> int:
-    from .calendar_api import CalendarClient
-
-    for line in CalendarClient().undo_last(args.count) or ["nothing to undo"]:
+    for line in store.undo(args.count) or ["nothing to undo"]:
         print(line)
     return 0
 
@@ -433,6 +433,8 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
+    except (CalendarError, store.AmendError) as exc:
+        raise SystemExit(str(exc)) from exc
     except KeyboardInterrupt:
         return 130
 
